@@ -1,0 +1,95 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.17-SNAPSHOT'
+    id 'maven-publish'
+}
+
+def gitCommitHash = { ->
+    try {
+        ExecOutput result = providers.exec {
+            commandLine = ['git', 'rev-parse', '--short', 'HEAD']
+            ignoreExitValue = true
+        }
+
+        if (result.getResult().get().getExitValue() != 0) {
+            return "unknown"
+        } else {
+            return result.standardOutput.asText.get().strip()
+        }
+    } catch (Exception ignored) {
+        return "unknown"
+    }
+}
+def buildtime = System.currentTimeSeconds()
+
+version = project.mod_version
+group = project.maven_group
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+loom {
+    accessWidenerPath = file("src/main/resources/nvidium.accesswidener")
+
+    runs {
+        it.configureEach {
+            vmArgs("-Xmx8G")
+        }
+    }
+}
+
+base {
+    archivesName = project.archives_base_name
+}
+
+processResources {
+    def modVersion = project.version
+
+    inputs.properties("version": modVersion, "commit": gitCommitHash, "buildtime": buildtime)
+
+    filesMatching("fabric.mod.json") {
+        expand "commit": gitCommitHash, "version": modVersion, "buildtime": buildtime
+    }
+}
+
+repositories {
+    mavenCentral()
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = "Modrinth"
+                url = "https://api.modrinth.com/maven"
+            }
+        }
+        filter {
+            includeGroup "maven.modrinth"
+        }
+    }
+    maven {
+        name = "CaffeineMC"
+        url = "https://maven.caffeinemc.net/releases"
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+    implementation(fabricApi.module("fabric-api-base", project.fabric_version))
+    implementation(fabricApi.module("fabric-block-getter-api-v2", project.fabric_version))
+    implementation(fabricApi.module("fabric-rendering-fluids-v1", project.fabric_version))
+    implementation(fabricApi.module("fabric-resource-loader-v0", project.fabric_version))
+
+    implementation "net.caffeinemc:sodium-fabric:0.9.4+mc26.3"
+    implementation "net.caffeinemc:sodium-fabric-api:0.9.4+mc26.3"
+
+    compileOnly "maven.modrinth:iris:1.12.3+26.3-fabric"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+test {
+    useJUnitPlatform()
+}

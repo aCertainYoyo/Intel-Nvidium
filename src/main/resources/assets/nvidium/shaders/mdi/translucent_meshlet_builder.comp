@@ -1,0 +1,147 @@
+#version 460
+
+#import <nvidium:mdi/mdi_scene.glsl>
+#ifdef TRANSLUCENCY_SORTING_QUADS
+#import <nvidium:mdi/mdi_vertex_format.glsl>
+#endif
+
+// Single ordered 64-lane workgroup preserves deterministic back-to-front region & section order for translucency
+layout(local_size_x = 64) in;
+
+shared uint wgSecMeshletPrefix[64];
+shared uint wgGlobalCursor;
+
+#ifdef TRANSLUCENCY_SORTING_QUADS
+float quadCenterDistSq(uint quadIdx, vec3 origin) {
+    vec3 sum = vec3(0.0);
+    uint vBase = quadIdx << 2;
+    for (uint c = 0u; c < 4u; c++) {
+        MdiVertex V = loadMdiVertex(vBase + c);
+        sum += decodeMdiVertexPosition(V) + origin + subchunkOffset.xyz;
+    }
+    return dot(sum, sum);
+}
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint numRegions = getRegionCount();
+    if (lane == 0u) {
+        wgGlobalCursor = 0u;
+    }
+    barrier();
+
+    for (uint r = 0u; r < numRegions; r++) {
+        uvec4 cmd = mdiTranslucencyCmd.data[r];
+        uint secCount = cmd.x;
+        uint baseSectionId = cmd.w;
+        if (secCount == 0u) {
+            continue;
+        }
+
+        for (uint batchBase = 0u; batchBase < secCount; batchBase += 64u) {
+            uint idx = batchBase + lane;
+            bool isValidLane = idx < secCount;
+            uint sectionId = 0u;
+            uint quadBase = 0u;
+            uint quadCount = 0u;
+            uint meshletCount = 0u;
+            uint transformId = 0u;
+            uint modeAndTransIdx = 0u;
+            uvec3 originBits = uvec3(0u);
+            vec3 origin = vec3(0.0);
+
+            if (isValidLane) {
+                uint secLocal = mdiSectionIndices.data[baseSectionId + idx].y;
+                sectionId = baseSectionId + secLocal;
+                ivec4 header = mdiSectionData.data[sectionId].header;
+                quadBase = uint(header.w);
+                quadCount = uint(max(mdiSectionData.data[sectionId].tranlucentQuadCount, 0));
+
+                ivec3 chunk = ivec3(header.xyz) >> 8;
+                chunk.y &= 0x1ff;
+                chunk.y <<= 32 - 9;
+                chunk.y >>= 32 - 9;
+                transformId = unpackRegionTransformId32(mdiRegionData.data[sectionId >> 8]);
+                ivec3 relChunk = chunk - chunkPosition.xyz - unpackOriginOffsetId32(transformId);
+                origin = vec3(relChunk << 4);
+                originBits = floatBitsToUint(origin);
+
+                #ifdef TRANSLUCENCY_SORTING_SODIUM
+                int trIdx = mdiSectionData.data[sectionId].translucencyDataIdx;
+                if (trIdx >= 0) {
+                    modeAndTransIdx = 0x80000000u | uint(trIdx);
+                }
+                #endif
+
+                #ifdef TRANSLUCENCY_SORTING_QUADS
+                // Incremental odd-even neighbor pass per frame
+                uint jiggle = getFrameId() & 1u;
+                for (uint q = jiggle; q + 1u < quadCount; q += 2u) {
+                    float dA = quadCenterDistSq(quadBase + q, origin);
+                    float dB = quadCenterDistSq(quadBase + q + 1u, origin);
+                    if (dA < dB) {
+                        swapMdiQuadInPlace(quadBase + q, quadBase + q + 1u);
+                    }
+                }
+                #endif
+
+                meshletCount = (quadCount + 15u) >> 4;
+
+                #ifdef STATISTICS_QUADS
+                if (quadCount > 0u) {
+                    atomicAdd(mdiStats.data[4], quadCount);
+                }
+                #endif
+            }
+
+            // 64-element inclusive prefix sum in SLM
+            wgSecMeshletPrefix[lane] = meshletCount;
+            barrier();
+
+            uint addend = (lane >= 1u) ? wgSecMeshletPrefix[lane - 1u] : 0u;
+            barrier(); wgSecMeshletPrefix[lane] += addend; barrier();
+            addend = (lane >= 2u) ? wgSecMeshletPrefix[lane - 2u] : 0u;
+            barrier(); wgSecMeshletPrefix[lane] += addend; barrier();
+            addend = (lane >= 4u) ? wgSecMeshletPrefix[lane - 4u] : 0u;
+            barrier(); wgSecMeshletPrefix[lane] += addend; barrier();
+            addend = (lane >= 8u) ? wgSecMeshletPrefix[lane - 8u] : 0u;
+            barrier(); wgSecMeshletPrefix[lane] += addend; barrier();
+            addend = (lane >= 16u) ? wgSecMeshletPrefix[lane - 16u] : 0u;
+            barrier(); wgSecMeshletPrefix[lane] += addend; barrier();
+            addend = (lane >= 32u) ? wgSecMeshletPrefix[lane - 32u] : 0u;
+            barrier(); wgSecMeshletPrefix[lane] += addend; barrier();
+
+            uint myOffset = wgGlobalCursor + (wgSecMeshletPrefix[lane] - meshletCount);
+            uint batchTotal = wgSecMeshletPrefix[63];
+
+            if (isValidLane && meshletCount > 0u && myOffset < MDI_MAX_TRANSLUCENT_MESHLETS) {
+                uint writable = min(meshletCount, MDI_MAX_TRANSLUCENT_MESHLETS - myOffset);
+                for (uint m = 0u; m < writable; m++) {
+                    uint qOff = m << 4;
+                    uint qCnt = min(16u, quadCount - qOff);
+                    uint effectiveMode = modeAndTransIdx;
+                    uint effectiveQuadBase = quadBase + qOff;
+                    if ((modeAndTransIdx & 0x80000000u) != 0u) {
+                        // Advance translucency sort index offset by qOff while keeping baseDataOffset in quadBase
+                        effectiveQuadBase = quadBase;
+                        effectiveMode = 0x80000000u | ((modeAndTransIdx & 0x7FFFFFFFu) + qOff);
+                    }
+                    uint dst = (MDI_TRANSLUCENT_MESHLET_BASE + myOffset + m) * 2u;
+                    mdiMeshlets.data[dst]      = uvec4(effectiveQuadBase, qCnt, transformId, effectiveMode);
+                    mdiMeshlets.data[dst + 1u] = uvec4(originBits, 0u);
+                }
+            }
+            barrier();
+
+            if (lane == 0u) {
+                wgGlobalCursor = min(wgGlobalCursor + batchTotal, MDI_MAX_TRANSLUCENT_MESHLETS);
+            }
+            barrier();
+        }
+    }
+
+    if (lane == 0u) {
+        mdiIndirect.words[MDI_CMD_TRANSLUCENT + 1u] = wgGlobalCursor;
+    }
+}

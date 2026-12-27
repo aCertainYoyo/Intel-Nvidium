@@ -1,0 +1,126 @@
+#version 460
+
+#import <nvidium:mdi/mdi_scene.glsl>
+
+layout(local_size_x = 64) in;
+
+#ifdef TEMPORAL_PASS
+#define CMD_WORD_OFFSET MDI_CMD_TEMPORAL
+#define MESHLET_BASE    MDI_TEMPORAL_MESHLET_BASE
+#define MESHLET_CAP     MDI_MAX_TEMPORAL_MESHLETS
+#else
+#define CMD_WORD_OFFSET MDI_CMD_PRIMARY
+#define MESHLET_BASE    0u
+#define MESHLET_CAP     MDI_MAX_PRIMARY_MESHLETS
+#endif
+
+bvec3 and3(bvec3 a, bvec3 b) {
+    return bvec3(a.x && b.x, a.y && b.y, a.z && b.z);
+}
+
+void emitContiguousSlice(uint sliceStartQuad, uint sliceQuadCount, uint transformId, uvec3 originBits) {
+    if (sliceQuadCount == 0u) {
+        return;
+    }
+    uint numMeshlets = (sliceQuadCount + 15u) >> 4;
+    uint baseIdx = atomicAdd(mdiIndirect.words[CMD_WORD_OFFSET + 1u], numMeshlets);
+    if (baseIdx >= MESHLET_CAP) {
+        return;
+    }
+    uint writable = min(numMeshlets, MESHLET_CAP - baseIdx);
+    for (uint m = 0u; m < writable; m++) {
+        uint qOff = m << 4;
+        uint qCnt = min(16u, sliceQuadCount - qOff);
+        uint dst = (MESHLET_BASE + baseIdx + m) * 2u;
+        mdiMeshlets.data[dst]      = uvec4(sliceStartQuad + qOff, qCnt, transformId, 0u);
+        mdiMeshlets.data[dst + 1u] = uvec4(originBits, 0u);
+    }
+}
+
+void processSection(uint sectionId) {
+    ivec4 header = mdiSectionData.data[sectionId].header;
+    uvec4 ranges = uvec4(mdiSectionData.data[sectionId].renderRanges);
+
+    ivec3 chunk = ivec3(header.xyz) >> 8;
+    chunk.y &= 0x1ff;
+    chunk.y <<= 32 - 9;
+    chunk.y >>= 32 - 9;
+    chunk -= chunkPosition.xyz;
+
+    uint transformId = unpackRegionTransformId32(mdiRegionData.data[sectionId >> 8]);
+    chunk -= unpackOriginOffsetId32(transformId);
+    vec3 origin = vec3(chunk << 4);
+    uvec3 originBits = floatBitsToUint(origin);
+
+    uvec3 cA_ = ranges.xyz & 0xFFFFu;
+    uvec3 cB_ = ranges.xyz >> 16;
+    uvec3 cA = uvec3(cA_.x, cB_.x, cA_.y);
+    uvec3 cB = uvec3(cB_.y, cA_.z, cB_.z);
+
+    bvec3 a;
+    bvec3 b;
+    if (useBlockFaceCulling()) {
+        a = and3(notEqual(cA, uvec3(0)), lessThanEqual(chunk, ivec3(0)));
+        b = and3(notEqual(cB, uvec3(0)), lessThanEqual(ivec3(0), chunk));
+    } else {
+        a = notEqual(cA, uvec3(0));
+        b = notEqual(cB, uvec3(0));
+    }
+
+    uint off = (ranges.w >> 16) + uint(header.w);
+    uint naa = ranges.w & 0xFFFFu;
+
+    bool vis[7] = bool[7](a.x, a.y, a.z, b.x, b.y, b.z, naa != 0u);
+    uint cnt[7] = uint[7](cA.x, cA.y, cA.z, cB.x, cB.y, cB.z, naa);
+
+    // Merge adjacent visible face bins into contiguous slices before emitting 16-quad meshlets
+    uint runStart = 0u;
+    uint runCount = 0u;
+    uint totalQuads = 0u;
+
+    for (uint f = 0u; f < 7u; f++) {
+        if (vis[f] && cnt[f] > 0u) {
+            if (runCount == 0u) {
+                runStart = off;
+            }
+            runCount += cnt[f];
+            totalQuads += cnt[f];
+        } else if (runCount > 0u) {
+            emitContiguousSlice(runStart, runCount, transformId, originBits);
+            runCount = 0u;
+        }
+        off += cnt[f];
+    }
+    if (runCount > 0u) {
+        emitContiguousSlice(runStart, runCount, transformId, originBits);
+    }
+
+    #ifndef TEMPORAL_PASS
+    #ifdef STATISTICS_QUADS
+    if (totalQuads > 0u) {
+        atomicAdd(mdiStats.data[4], totalQuads);
+    }
+    #endif
+    #endif
+}
+
+void main() {
+    uint regionDrawIdx = gl_WorkGroupID.x;
+    #ifdef TEMPORAL_PASS
+    uvec4 cmd = mdiTemporalCmd.data[regionDrawIdx];
+    #else
+    uvec4 cmd = mdiTerrainCmd.data[regionDrawIdx];
+    #endif
+
+    uint sectionCount = cmd.x;
+    uint baseSectionId = cmd.w;
+
+    for (uint i = gl_LocalInvocationID.x; i < sectionCount; i += 64u) {
+        #ifdef TEMPORAL_PASS
+        uint secLocal = mdiSectionIndices.data[baseSectionId + i].z;
+        #else
+        uint secLocal = mdiSectionIndices.data[baseSectionId + i].x;
+        #endif
+        processSection(baseSectionId + secLocal);
+    }
+}

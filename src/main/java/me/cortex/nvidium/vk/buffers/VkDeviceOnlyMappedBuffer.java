@@ -1,0 +1,136 @@
+package me.cortex.nvidium.vk.buffers;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanUtils;
+import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.mixin.minecraft.FrontendGpuDeviceAccessor;
+import me.cortex.nvidium.vk.TrackedObject;
+import me.cortex.nvidium.vk.shader.VkPipelineLayout;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.util.vma.Vma;
+import org.lwjgl.util.vma.VmaAllocationCreateInfo;
+import org.lwjgl.vulkan.*;
+
+import java.nio.LongBuffer;
+import java.util.function.Supplier;
+
+import static org.lwjgl.util.vma.Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+import static org.lwjgl.vulkan.VK10.*;
+import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+import static org.lwjgl.vulkan.VK12.vkGetBufferDeviceAddress;
+
+public class VkDeviceOnlyMappedBuffer extends TrackedObject implements VkBuffer {
+    private final VulkanDevice vkDevice;
+    private final long handle;
+    private final long vmaAllocation;
+    private final long deviceAddr;
+    private final long size;
+    private final Supplier<String> label;
+
+    public VkDeviceOnlyMappedBuffer(long size, int bufferUsage, int allocFlags, Supplier<String> label) {
+        this.label = label;
+        this.vkDevice = (VulkanDevice) ((FrontendGpuDeviceAccessor) RenderSystem.getDevice()).nvidium$getGpuDeviceBackend();
+        this.size = size;
+
+        int effectiveUsage = bufferUsage | (Nvidium.SUPPORTS_BUFFER_DEVICE_ADDRESS ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkBufferCreateInfo bufferCreateInfo = VkBufferCreateInfo.calloc(stack)
+                    .sType$Default()
+                    .size(size)
+                    .usage(effectiveUsage)
+                    .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+
+            VmaAllocationCreateInfo allocCreateInfo = VmaAllocationCreateInfo.calloc(stack)
+                    .usage(VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE)
+                    .flags(allocFlags);
+
+            LongBuffer bufferPtr = stack.callocLong(1);
+            PointerBuffer allocPtr = stack.callocPointer(1);
+            int result = Vma.vmaCreateBuffer(vkDevice.vma(), bufferCreateInfo, allocCreateInfo, bufferPtr, allocPtr, null);
+            VulkanUtils.crashIfFailure(vkDevice, result, "Failed to allocate VkDeviceOnlyMappedBuffer (" + label.get() + ") " + result);
+
+            this.vmaAllocation = allocPtr.get(0);
+            this.handle = bufferPtr.get(0);
+
+            if (Nvidium.SUPPORTS_BUFFER_DEVICE_ADDRESS) {
+                VkBufferDeviceAddressInfo addressInfo = VkBufferDeviceAddressInfo.calloc(stack)
+                        .sType$Default()
+                        .buffer(this.handle);
+                this.deviceAddr = vkGetBufferDeviceAddress(this.vkDevice.vkDevice(), addressInfo);
+                if (this.deviceAddr == MemoryUtil.NULL) {
+                    Vma.vmaDestroyBuffer(this.vkDevice.vma(), this.handle, this.vmaAllocation);
+                    throw new IllegalStateException("Failed to get buffer device address for " + label.get());
+                }
+            } else {
+                this.deviceAddr = 0L;
+            }
+
+            vkDevice.instance().debug().setObjectName(vkDevice.vkDevice(), VK_OBJECT_TYPE_BUFFER, handle, label);
+
+            if (Nvidium.IS_DEBUG) {
+                Nvidium.LOGGER.debug("Created VkDeviceOnlyMappedBuffer {} ({} bytes) => 0x{}", label.get(), size, Long.toHexString(this.handle));
+            }
+        }
+    }
+
+    @Override
+    public long getHandle() {
+        return handle;
+    }
+
+    @Override
+    public void delete() {
+        if (Nvidium.IS_DEBUG) {
+            Nvidium.LOGGER.debug("Deleting VkDeviceOnlyMappedBuffer {}", label.get());
+        }
+        super.free0();
+        vkDevice.graphicsQueue().waitIdle();
+        Vma.vmaDestroyBuffer(vkDevice.vma(), this.handle, this.vmaAllocation);
+    }
+
+    public void bind(VkCommandBuffer commandBuffer, VkPipelineLayout layout, long size, int bindType) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
+            bufferInfo.get(0)
+                    .buffer(this.handle)
+                    .offset(0)
+                    .range(size);
+
+            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(1, stack);
+            writes.get(0)
+                    .sType$Default()
+                    .dstBinding(0)
+                    .dstArrayElement(0)
+                    .descriptorCount(1)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                    .pBufferInfo(bufferInfo);
+
+            KHRPushDescriptor.vkCmdPushDescriptorSetKHR(
+                    commandBuffer,
+                    bindType,
+                    layout.layout(),
+                    0,
+                    writes
+            );
+        }
+    }
+
+    @Override
+    public long getDeviceAddress() {
+        return deviceAddr;
+    }
+
+    @Override
+    public long getSize() {
+        return size;
+    }
+
+    @Override
+    public void free() {
+        this.delete();
+    }
+}

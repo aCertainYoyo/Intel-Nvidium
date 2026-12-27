@@ -1,0 +1,243 @@
+package me.cortex.nvidium.config;
+
+import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.intel.IntelRenderMode;
+import me.cortex.nvidium.sodiumCompat.NvidiumOptionFlags;
+import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
+import net.caffeinemc.mods.sodium.api.config.StorageEventHandler;
+import net.caffeinemc.mods.sodium.api.config.option.OptionFlag;
+import net.caffeinemc.mods.sodium.api.config.option.OptionImpact;
+import net.caffeinemc.mods.sodium.api.config.structure.ConfigBuilder;
+import net.caffeinemc.mods.sodium.client.gui.options.control.ControlValueFormatterImpls;
+import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+
+public class ConfigGuiBuilder implements ConfigEntryPoint {
+    private static final NvidiumConfigStore store = new NvidiumConfigStore();
+    private final StorageEventHandler saveConfig = store::save;
+    private final StorageEventHandler noSave = () -> {};
+
+    @Override
+    public void registerConfigLate(ConfigBuilder builder) {
+        var page = builder.createOptionPage()
+                .setName(Component.translatable("nvidium.options.pages.nvidium"));
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:disable_nvidium"))
+                        .setName(Component.translatable("nvidium.options.disable_nvidium.name"))
+                        .setTooltip(Component.translatable("nvidium.options.disable_nvidium.tooltip"))
+                        .setDefaultValue(false)
+                        .setImpact(OptionImpact.HIGH)
+                        .setBinding(value -> Nvidium.FORCE_DISABLE = value, () -> Nvidium.FORCE_DISABLE)
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.noSave)
+        );
+
+        if (Nvidium.IS_OPENGL) {
+            page.addOption(
+                    builder.createBooleanOption(Identifier.parse("nvidium:opengl_disable"))
+                            .setName(Component.translatable("nvidium.options.disable_opengl"))
+                            .setTooltip(Component.translatable("nvidium.options.disable_opengl.tooltip"))
+                            .setImpact(OptionImpact.HIGH)
+                            .setDefaultValue(true)
+                            .setBinding(v -> {}, () -> false)
+                            .setStorageHandler(this.noSave)
+            );
+        }
+
+        if (Nvidium.IS_COMPATIBLE && !Nvidium.IS_ENABLED && !Nvidium.FORCE_DISABLE) {
+            page.addOption(
+                    builder.createBooleanOption(Identifier.parse("nvidium:force_disabled_nvidium"))
+                            .setName(Component.translatable("nvidium.options.iris_disabled.name"))
+                            .setTooltip(Component.translatable("nvidium.options.iris_disabled.tooltip"))
+                            .setImpact(OptionImpact.VARIES)
+                            .setDefaultValue(true)
+                            .setBinding(v -> {}, () -> false)
+                            .setStorageHandler(this.noSave)
+            );
+        }
+
+        page.addOption(
+                builder.createEnumOption(Identifier.parse("nvidium:render_mode"), IntelRenderMode.class)
+                        .setName(Component.translatable("nvidium.options.render_mode.name"))
+                        .setTooltip(Component.translatable("nvidium.options.render_mode.tooltip"))
+                        .setDefaultValue(IntelRenderMode.AUTO)
+                        .setBinding(v -> store.getData().render_mode = v, () -> store.getData().render_mode)
+                        .setImpact(OptionImpact.HIGH)
+                        .setElementNameProvider(e -> new Component[]{
+                                Component.translatable("nvidium.options.render_mode.auto"),
+                                Component.translatable("nvidium.options.render_mode.mesh_shader"),
+                                Component.translatable("nvidium.options.render_mode.compute_mdi")
+                        }[e.ordinal()])
+                        .setFlags(OptionFlag.REQUIRES_GAME_RESTART)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:auto_prefer_vulkan"))
+                        .setName(Component.translatable("nvidium.options.auto_prefer_vulkan.name"))
+                        .setTooltip(Component.translatable("nvidium.options.auto_prefer_vulkan.tooltip"))
+                        .setDefaultValue(true)
+                        .setImpact(OptionImpact.LOW)
+                        .setBinding(v -> store.getData().auto_prefer_vulkan = v, () -> store.getData().auto_prefer_vulkan)
+                        .setFlags(OptionFlag.REQUIRES_GAME_RESTART)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createIntegerOption(Identifier.parse("nvidium:region_keep_distace"))
+                        .setName(Component.translatable("nvidium.options.region_keep_distance.name"))
+                        .setTooltip(Component.translatable("nvidium.options.region_keep_distance.tooltip"))
+                        .setImpact(OptionImpact.VARIES)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setBinding(v -> store.getData().region_keep_distance = v, () -> store.getData().region_keep_distance)
+                        .setRange(32, 257, 1)
+                        .setDefaultValue(32)
+                        .setValueFormatter(x -> Component.literal(x == 32 || x <= Minecraft.getInstance().options.getEffectiveRenderDistance()
+                                ? "Vanilla"
+                                : (x == 257 ? "Keep All" : x + " chunks")))
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:enable_temporal_coherence"))
+                        .setName(Component.translatable("nvidium.options.enable_temporal_coherence.name"))
+                        .setTooltip(Component.translatable("nvidium.options.enable_temporal_coherence.tooltip"))
+                        .setDefaultValue(true)
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setBinding(v -> store.getData().enable_temporal_coherence = v, () -> store.getData().enable_temporal_coherence)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:automatic_memory_limit"))
+                        .setName(Component.translatable("nvidium.options.automatic_memory_limit.name"))
+                        .setTooltip(Component.translatable("nvidium.options.automatic_memory_limit.tooltip"))
+                        .setDefaultValue(true)
+                        .setImpact(OptionImpact.VARIES)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setBinding(v -> store.getData().automatic_memory = v, () -> store.getData().automatic_memory)
+                        .setFlags(Nvidium.SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER ? new OptionFlag[0] : new OptionFlag[]{OptionFlag.REQUIRES_RENDERER_RELOAD})
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createIntegerOption(Identifier.parse("nvidium:max_gpu_memory"))
+                        .setName(Component.translatable("nvidium.options.max_gpu_memory.name"))
+                        .setTooltip(Component.translatable("nvidium.options.max_gpu_memory.tooltip"))
+                        .setDefaultValue(2048)
+                        .setRange(512, 16384, 256)
+                        .setValueFormatter(ControlValueFormatterImpls.translateVariable("nvidium.options.mb"))
+                        .setImpact(OptionImpact.VARIES)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED && !c.readBooleanOption(Identifier.parse("nvidium:automatic_memory_limit")),
+                                Identifier.parse("nvidium:automatic_memory_limit"))
+                        .setBinding(v -> store.getData().max_geometry_memory = v, () -> store.getData().max_geometry_memory)
+                        .setFlags(Nvidium.SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER ? new OptionFlag[0] : new OptionFlag[]{OptionFlag.REQUIRES_RENDERER_RELOAD})
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:disable_sparse_buffers"))
+                        .setName(Component.translatable("nvidium.options.disable_sparse_buffers.name"))
+                        .setTooltip(Component.translatable("nvidium.options.disable_sparse_buffers.tooltip"))
+                        .setDefaultValue(false)
+                        .setImpact(OptionImpact.LOW)
+                        .setBinding(v -> store.getData().disable_sparse_buffers = v, () -> store.getData().disable_sparse_buffers)
+                        .setFlags(OptionFlag.REQUIRES_GAME_RESTART)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:render_fog"))
+                        .setName(Component.translatable("nvidium.options.render_fog.name"))
+                        .setTooltip(Component.translatable("nvidium.options.render_fog.tooltip"))
+                        .setDefaultValue(true)
+                        .setBinding(v -> store.getData().render_fog = v, () -> store.getData().render_fog)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:use_sodium_vertex_format"))
+                        .setName(Component.translatable("nvidium.options.use_sodium_vertex_format.name"))
+                        .setTooltip(Component.translatable("nvidium.options.use_sodium_vertex_format.tooltip"))
+                        .setDefaultValue(false)
+                        .setBinding(v -> store.getData().use_sodium_vertex_format = v, () -> store.getData().use_sodium_vertex_format)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setImpact(OptionImpact.LOW)
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:cull_degenerate_triangles"))
+                        .setName(Component.translatable("nvidium.options.cull_degenerate_triangles.name"))
+                        .setTooltip(Component.translatable("nvidium.options.cull_degenerate_triangles.tooltip"))
+                        .setDefaultValue(true)
+                        .setBinding(v -> store.getData().cull_degenerate_triangles = v, () -> store.getData().cull_degenerate_triangles)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED && Nvidium.USE_MESH_SHADER_PIPELINE)
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:use_nv_fragment_shader_barycentric"))
+                        .setName(Component.translatable("nvidium.options.use_nv_fragment_shader_barycentric.name"))
+                        .setTooltip(Component.translatable("nvidium.options.use_nv_fragment_shader_barycentric.tooltip"))
+                        .setDefaultValue(false)
+                        .setBinding(v -> store.getData().use_nv_fragment_shader_barycentric = v, () -> store.getData().use_nv_fragment_shader_barycentric)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED && Nvidium.USE_MESH_SHADER_PIPELINE && Nvidium.SUPPORT_VK_KHR_fragment_shader_barycentric)
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createEnumOption(Identifier.parse("nvidium:translucency_sorting"), TranslucencySortingLevel.class)
+                        .setName(Component.translatable("nvidium.options.translucency_sorting.name"))
+                        .setTooltip(Component.translatable("nvidium.options.translucency_sorting.tooltip"))
+                        .setDefaultValue(TranslucencySortingLevel.SODIUM)
+                        .setBinding(v -> store.getData().translucency_sorting_level = v, () -> store.getData().translucency_sorting_level)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setImpact(OptionImpact.MEDIUM)
+                        .setElementNameProvider(e -> new Component[]{
+                                Component.translatable("nvidium.options.translucency_sorting.none"),
+                                Component.translatable("nvidium.options.translucency_sorting.sections"),
+                                Component.translatable("nvidium.options.translucency_sorting.quads"),
+                                Component.translatable("nvidium.options.translucency_sorting.sodium")
+                        }[e.ordinal()])
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
+                builder.createEnumOption(Identifier.parse("nvidium:statistics_level"), StatisticsLoggingLevel.class)
+                        .setName(Component.translatable("nvidium.options.statistics_level.name"))
+                        .setTooltip(Component.translatable("nvidium.options.statistics_level.tooltip"))
+                        .setDefaultValue(StatisticsLoggingLevel.NONE)
+                        .setBinding(v -> store.getData().statistics_level = v, () -> store.getData().statistics_level)
+                        .setEnabledProvider(c -> Nvidium.IS_ENABLED)
+                        .setImpact(OptionImpact.LOW)
+                        .setElementNameProvider(e -> new Component[]{
+                                Component.translatable("nvidium.options.statistics_level.none"),
+                                Component.translatable("nvidium.options.statistics_level.frustum"),
+                                Component.translatable("nvidium.options.statistics_level.regions"),
+                                Component.translatable("nvidium.options.statistics_level.sections"),
+                                Component.translatable("nvidium.options.statistics_level.quads"),
+                                Component.translatable("nvidium.options.statistics_level.cull")
+                        }[e.ordinal()])
+                        .setFlags(NvidiumOptionFlags.REQUIRES_SHADER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        builder.registerOwnModOptions()
+                .setIcon(Identifier.parse("nvidium:nvidium.png"))
+                .setColorTheme(builder.createColorTheme().setBaseThemeRGB(0x0071C5))
+                .addPage(page);
+    }
+}
