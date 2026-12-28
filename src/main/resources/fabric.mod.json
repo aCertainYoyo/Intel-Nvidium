@@ -10,7 +10,7 @@
     "buildtime": "${buildtime}"
   },
   "name": "Intel-Nvidium",
-  "description": "GPU-driven Vulkan terrain rendering engine for Sodium on Intel GPUs (Arc, Iris Xe, and UHD Graphics)",
+  "description": "GPU-driven Vulkan terrain rendering engine for Sodium and Iris on Intel GPUs (Arc, Iris Xe, and UHD Graphics)",
   "authors": [
     "aCertainYoyo"
   ],
@@ -22,7 +22,7 @@
     "sources": "https://github.com/aCertainYoyo/Intel-Nvidium",
     "issues": "https://github.com/aCertainYoyo/Intel-Nvidium/issues"
   },
-  "license": "LGPL-3.0",
+  "license": "MIT",
   "icon": "assets/nvidium/nvidium.png",
   "environment": "client",
   "entrypoints": {
@@ -38,5 +38,8 @@
     "fabricloader": ">=0.18.4",
     "minecraft": ["26.3"],
     "sodium": ">=0.9.2"
+  },
+  "suggests": {
+    "iris": ">=1.12.3"
   }
 }

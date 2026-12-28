@@ -17,6 +17,7 @@ import java.nio.file.StandardCopyOption;
 public class NvidiumConfig {
     public IntelRenderMode render_mode = IntelRenderMode.AUTO;
     public boolean auto_prefer_vulkan = true;
+    public boolean enable_iris_support = true;
     public boolean disable_sparse_buffers = false;
 
     public boolean enable_temporal_coherence = true;

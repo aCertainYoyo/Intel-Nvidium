@@ -1,0 +1,243 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#import <nvidium:iris/iris_common.glsl>
+
+layout(local_size_x = WORKGROUP_LANES, local_size_y = 1, local_size_z = 1) in;
+
+shared uint wgTranslucentPrefix[WORKGROUP_LANES];
+
+bool isBoxCulled(vec3 relMin, vec3 relMax, float maxDist) {
+    return relMax.x < -maxDist || relMin.x > maxDist
+        || relMax.y < -maxDist || relMin.y > maxDist
+        || relMax.z < -maxDist || relMin.z > maxDist;
+}
+
+bool testShadowPlanes(vec3 relMin, vec3 relMax, int planeCount) {
+    for (int p = 0; p < planeCount; p++) {
+        vec4 plane = shadowPlanes[p];
+        float testX = (plane.x < 0.0) ? relMin.x : relMax.x;
+        float testY = (plane.y < 0.0) ? relMin.y : relMax.y;
+        float testZ = (plane.z < 0.0) ? relMin.z : relMax.z;
+        if (plane.x * testX + plane.y * testY + plane.z * testZ < -plane.w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSectionShadowVisible(ivec4 header) {
+    int mode = shadowModeAndCounts.x;
+    if (mode == SHADOW_MODE_CULL_ALL) {
+        return false;
+    }
+    if (mode == SHADOW_MODE_ALL_SECTIONS) {
+        return true;
+    }
+
+    ivec3 chunkPos = unpackSectionChunkPos(header);
+    vec3 secOrigin = vec3(chunkPos << 4);
+    vec3 localMin = vec3(float(header.x & 0xF), float(header.y & 0xF), float(header.z & 0xF));
+    vec3 localMax = localMin + vec3(
+        float(((header.x >> 4) & 0xF) + 1),
+        float(((header.y >> 4) & 0xF) + 1),
+        float(((header.z >> 4) & 0xF) + 1)
+    );
+
+    float margin = shadowOuterBoxAndMargin.y;
+    vec3 relMin = (secOrigin + localMin - vec3(margin)) - shadowCenterAndInnerBox.xyz;
+    vec3 relMax = (secOrigin + localMax + vec3(margin)) - shadowCenterAndInnerBox.xyz;
+
+    float outerDist = shadowOuterBoxAndMargin.x;
+    if (outerDist >= 0.0 && isBoxCulled(relMin, relMax, outerDist)) {
+        return false;
+    }
+
+    if (mode == SHADOW_MODE_BOX_ONLY) {
+        return true;
+    }
+
+    if (mode == SHADOW_MODE_SAFE_ZONE_FRUSTUM) {
+        float safeZoneDist = shadowCenterAndInnerBox.w;
+        if (safeZoneDist >= 0.0 && !isBoxCulled(relMin, relMax, safeZoneDist)) {
+            return true;
+        }
+    }
+
+    return testShadowPlanes(relMin, relMax, shadowModeAndCounts.y);
+}
+
+void emitShadowSolid(Section sec, uint dstCmdStart, uint maxCmdLimit) {
+    uint curQuad = uint(sec.header.w) + uint(max(sec.tranlucentQuadCount, 0));
+    uvec4 totalVec = uvec4(sec.renderRanges);
+    uvec4 solidVec = sec.solidRanges;
+
+    uint outIdx = 0u;
+    uint activeStart = 0u;
+    uint activeLen = 0u;
+
+    [[unroll]]
+    for (uint f = 0u; f < 7u; f++) {
+        uint totalF = unpackCount16(totalVec, f);
+        uint solidF = min(unpackCount16(solidVec, f), totalF);
+        if (solidF > 0u) {
+            if (activeLen > 0u && (activeStart + activeLen) == curQuad) {
+                activeLen += solidF;
+            } else {
+                if (activeLen > 0u && outIdx < maxCmdLimit) {
+                    WRITE_INDEXED_CMD(irisPrimarySolidCmds, dstCmdStart + outIdx, activeStart, activeLen);
+                    outIdx++;
+                }
+                activeStart = curQuad;
+                activeLen = solidF;
+            }
+        }
+        curQuad += totalF;
+    }
+
+    if (activeLen > 0u && outIdx < maxCmdLimit) {
+        WRITE_INDEXED_CMD(irisPrimarySolidCmds, dstCmdStart + outIdx, activeStart, activeLen);
+    }
+}
+
+void emitShadowCutout(Section sec, uint dstCmdStart, uint maxCmdLimit) {
+    uint curQuad = uint(sec.header.w) + uint(max(sec.tranlucentQuadCount, 0));
+    uvec4 totalVec = uvec4(sec.renderRanges);
+    uvec4 solidVec = sec.solidRanges;
+
+    uint outIdx = 0u;
+    uint activeStart = 0u;
+    uint activeLen = 0u;
+
+    [[unroll]]
+    for (uint f = 0u; f < 7u; f++) {
+        uint totalF = unpackCount16(totalVec, f);
+        uint solidF = min(unpackCount16(solidVec, f), totalF);
+        uint cutoutStart = curQuad + solidF;
+        uint cutoutLen = totalF - solidF;
+        if (cutoutLen > 0u) {
+            if (activeLen > 0u && (activeStart + activeLen) == cutoutStart) {
+                activeLen += cutoutLen;
+            } else {
+                if (activeLen > 0u && outIdx < maxCmdLimit) {
+                    WRITE_INDEXED_CMD(irisCutoutCmds, dstCmdStart + outIdx, activeStart, activeLen);
+                    outIdx++;
+                }
+                activeStart = cutoutStart;
+                activeLen = cutoutLen;
+            }
+        }
+        curQuad += totalF;
+    }
+
+    if (activeLen > 0u && outIdx < maxCmdLimit) {
+        WRITE_INDEXED_CMD(irisCutoutCmds, dstCmdStart + outIdx, activeStart, activeLen);
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wgId = gl_WorkGroupID.x;
+
+    uvec4 meta0 = irisRegionMeta.data[wgId * 2u];
+    uvec4 meta1 = irisRegionMeta.data[wgId * 2u + 1u];
+
+    uint regionId = meta0.x;
+    uint solidBase = meta0.y;
+    uint cutoutBase = meta0.z;
+    uint translucentBase = meta0.w;
+
+    uint maxSolidCmds = meta1.y;
+    uint maxCutoutCmds = meta1.z;
+    uint maxTranslucentCmds = meta1.w;
+
+    uint countBase = wgId * 4u;
+    if (lane == 0u) {
+        irisDrawCounts.counts[countBase + 0u] = 0u;
+        irisDrawCounts.counts[countBase + 1u] = 0u;
+        irisDrawCounts.counts[countBase + 2u] = 0u;
+        irisDrawCounts.counts[countBase + 3u] = 0u;
+    }
+    barrier();
+
+    uint baseSectionId = regionId << 8;
+    uint laneTranslucentCount = 0u;
+    uvec2 laneTranslucentSlices[SECTIONS_PER_LANE];
+
+    [[unroll]]
+    for (uint i = 0u; i < SECTIONS_PER_LANE; i++) {
+        uint localSlot = lane * SECTIONS_PER_LANE + i;
+        uint secIdx = baseSectionId + localSlot;
+        Section sec = irisSections.data[secIdx];
+
+        if (!sectionEmptyOrHidden(sec.header) && isSectionShadowVisible(sec.header)) {
+            // Iris disables block-face culling in the shadow pass so backfaces still cast shadows
+            uint solidCmdCount = countMergedSlices(sec, 0x7Fu, true);
+            if (solidCmdCount > 0u && maxSolidCmds > 0u) {
+                uint sOff = atomicAdd(irisDrawCounts.counts[countBase + 0u], solidCmdCount);
+                if (sOff < maxSolidCmds) {
+                    emitShadowSolid(sec, solidBase + sOff, maxSolidCmds - sOff);
+                }
+            }
+
+            uint cutoutCmdCount = countMergedSlices(sec, 0x7Fu, false);
+            if (cutoutCmdCount > 0u && maxCutoutCmds > 0u) {
+                uint cOff = atomicAdd(irisDrawCounts.counts[countBase + 2u], cutoutCmdCount);
+                if (cOff < maxCutoutCmds) {
+                    emitShadowCutout(sec, cutoutBase + cOff, maxCutoutCmds - cOff);
+                }
+            }
+        }
+
+        uint trSecIdx = getReflectedTranslucentSectionId(secIdx);
+        Section trSec = irisSections.data[trSecIdx];
+        if (trSec.tranlucentQuadCount > 0 && !sectionEmptyOrHidden(trSec.header) && isSectionShadowVisible(trSec.header)) {
+            laneTranslucentSlices[laneTranslucentCount++] = uvec2(uint(trSec.header.w), uint(trSec.tranlucentQuadCount));
+        }
+    }
+
+    wgTranslucentPrefix[lane] = laneTranslucentCount;
+    barrier();
+
+    uint addend = (lane >= 1u) ? wgTranslucentPrefix[lane - 1u] : 0u;
+    barrier();
+    wgTranslucentPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 2u) ? wgTranslucentPrefix[lane - 2u] : 0u;
+    barrier();
+    wgTranslucentPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 4u) ? wgTranslucentPrefix[lane - 4u] : 0u;
+    barrier();
+    wgTranslucentPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 8u) ? wgTranslucentPrefix[lane - 8u] : 0u;
+    barrier();
+    wgTranslucentPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 16u) ? wgTranslucentPrefix[lane - 16u] : 0u;
+    barrier();
+    wgTranslucentPrefix[lane] += addend;
+    barrier();
+
+    uint totalTranslucent = min(wgTranslucentPrefix[WORKGROUP_LANES - 1u], maxTranslucentCmds);
+    uint trWritePos = wgTranslucentPrefix[lane] - laneTranslucentCount;
+
+    for (uint k = 0u; k < laneTranslucentCount; k++) {
+        uint slot = trWritePos + k;
+        if (slot < maxTranslucentCmds) {
+            uvec2 trSlice = laneTranslucentSlices[k];
+            WRITE_INDEXED_CMD(irisTranslucentCmds, translucentBase + slot, trSlice.x, trSlice.y);
+        }
+    }
+
+    if (lane == 0u) {
+        irisDrawCounts.counts[countBase + 0u] = min(irisDrawCounts.counts[countBase + 0u], maxSolidCmds);
+        irisDrawCounts.counts[countBase + 2u] = min(irisDrawCounts.counts[countBase + 2u], maxCutoutCmds);
+        irisDrawCounts.counts[countBase + 3u] = totalTranslucent;
+    }
+}

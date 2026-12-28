@@ -8,6 +8,7 @@ import me.cortex.nvidium.vk.buffers.VkSparseAddressableBuffer;
 
 import static org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+import static org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 
 public class BufferArena {
     private final SegmentedManager segments = new SegmentedManager();
@@ -31,11 +32,12 @@ public class BufferArena {
         }
         this.memorySize = effectiveMemory;
 
+        int arenaUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (Nvidium.SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER && Nvidium.USE_MESH_SHADER_PIPELINE) {
-            buffer = device.createSparseBuffer(fencePool, 80_000_000_000L, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0,
+            buffer = device.createSparseBuffer(fencePool, 80_000_000_000L, arenaUsage, 0,
                     () -> "TerrainArenaSparse");
         } else {
-            buffer = device.createDeviceOnlyMappedBuffer(this.memorySize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0,
+            buffer = device.createDeviceOnlyMappedBuffer(this.memorySize, arenaUsage, 0,
                     () -> "TerrainArenaVMA");
             this.segments.setLimit(this.memorySize / (4L * this.vertexFormatSize));
         }

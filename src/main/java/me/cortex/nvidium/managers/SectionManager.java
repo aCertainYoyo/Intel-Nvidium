@@ -13,6 +13,7 @@ import me.cortex.nvidium.vk.VkFencePool;
 import me.cortex.nvidium.vk.VkRenderDevice;
 import net.caffeinemc.mods.sodium.client.model.quad.properties.ModelQuadFacing;
 import net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer;
+import net.caffeinemc.mods.sodium.client.render.chunk.LocalSectionIndex;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkSortOutput;
@@ -28,7 +29,12 @@ import java.nio.IntBuffer;
 import static me.cortex.nvidium.Nvidium.LOGGER;
 
 public class SectionManager {
-    public static final int SECTION_SIZE = 32 + 16;
+    public static final int SECTION_SIZE = 64;
+
+    @FunctionalInterface
+    public interface SectionTimeCallback {
+        void onSectionTimeUpdated(int regionId, int localSectionIndex, int timeDeltaMs);
+    }
 
     private final RegionManager regionManager;
 
@@ -36,6 +42,13 @@ public class SectionManager {
     private final Long2IntOpenHashMap section2terrain = new Long2IntOpenHashMap();
     private final Long2IntOpenHashMap section2index = new Long2IntOpenHashMap();
     private final Long2IntOpenHashMap section2idxDataCount = new Long2IntOpenHashMap();
+    private final Long2IntOpenHashMap section2sliceCounts = new Long2IntOpenHashMap();
+
+    private final int[] regionSolidSliceCounts;
+    private final int[] regionCutoutSliceCounts;
+    private final int[] regionTranslucentSliceCounts;
+    private int maxObservedSliceQuads = 4096;
+    private SectionTimeCallback sectionTimeCallback;
 
     private final int quadVertexSize;
     public final UploadingBufferStream uploadStream;
@@ -65,13 +78,41 @@ public class SectionManager {
         this.quadVertexSize = quadVertexSize;
 
         this.terrainAreana = new BufferArena(device, fencePool, fallbackMemorySize, quadVertexSize);
-        // Multiply by full 256 sections per 8x4x8 region so region.id * TOTAL_SECTION_META_SIZE never overflows sectionBuffer
         this.regionManager = new RegionManager(device, maxRegions, maxRegions * 256, uploadStream, worldRenderer::enqueueRegionSort);
+
+        this.regionSolidSliceCounts = new int[maxRegions];
+        this.regionCutoutSliceCounts = new int[maxRegions];
+        this.regionTranslucentSliceCounts = new int[maxRegions];
 
         this.section2id.defaultReturnValue(-1);
         this.section2terrain.defaultReturnValue(-1);
         this.section2index.defaultReturnValue(-1);
+        this.section2sliceCounts.defaultReturnValue(0);
         this.translucencyQuadCounts.defaultReturnValue(null);
+    }
+
+    public int getQuadVertexSize() {
+        return this.quadVertexSize;
+    }
+
+    public int getRegionSolidSliceCapacity(int regionId) {
+        return this.regionSolidSliceCounts[regionId];
+    }
+
+    public int getRegionCutoutSliceCapacity(int regionId) {
+        return this.regionCutoutSliceCounts[regionId];
+    }
+
+    public int getRegionTranslucentSliceCapacity(int regionId) {
+        return this.regionTranslucentSliceCounts[regionId];
+    }
+
+    public int getMaxObservedSliceQuads() {
+        return this.maxObservedSliceQuads;
+    }
+
+    public void setSectionTimeCallback(SectionTimeCallback callback) {
+        this.sectionTimeCallback = callback;
     }
 
     public void uploadIndexBuffer(IntBuffer indexBuffer, int[] quadCountData, long upload) {
@@ -156,6 +197,10 @@ public class SectionManager {
             return;
         }
 
+        if (output.formatSize() != this.quadVertexSize) {
+            return;
+        }
+
         int translucentQuadCount = 0;
         var translucentData = result.meshes.get(DefaultTerrainRenderPasses.TRANSLUCENT);
         if (translucentData != null) {
@@ -170,6 +215,8 @@ public class SectionManager {
             }
             translucencyQuadCounts.put(sectionKey, quadOffsets);
             translucentQuadCount = quadOffsets[7];
+        } else {
+            translucencyQuadCounts.remove(sectionKey);
         }
 
         int terrainAddress;
@@ -200,12 +247,58 @@ public class SectionManager {
             MemoryUtil.memCopy(MemoryUtil.memAddress(output.geometry().getDirectBuffer()), geometryUpload, output.geometry().getLength());
         }
 
+        boolean isFirstUpload = !this.section2id.containsKey(sectionKey);
         int sectionIdx = this.section2id.computeIfAbsent(
                 sectionKey,
                 key -> this.regionManager.allocateSection(SectionPos.x(key), SectionPos.y(key), SectionPos.z(key))
         );
+        int regionId = sectionIdx >>> 8;
 
-        long metadata = regionManager.setSectionData(sectionIdx);
+        int solidSlices = 0;
+        int cutoutSlices = 0;
+        int maxQuadsInSlice = output.offsets()[7];
+        for (int f = 0; f < ModelQuadFacing.COUNT; f++) {
+            int totalF = output.offsets()[f] & 0xFFFF;
+            int solidF = output.solidOffsets()[f] & 0xFFFF;
+            int cutoutF = Math.max(0, totalF - solidF);
+            if (solidF > 0) {
+                solidSlices++;
+                if (solidF > maxQuadsInSlice) {
+                    maxQuadsInSlice = solidF;
+                }
+            }
+            if (cutoutF > 0) {
+                cutoutSlices++;
+                if (cutoutF > maxQuadsInSlice) {
+                    maxQuadsInSlice = cutoutF;
+                }
+            }
+        }
+        int translucentSlices = output.offsets()[7] > 0 ? 1 : 0;
+        if (maxQuadsInSlice > this.maxObservedSliceQuads) {
+            this.maxObservedSliceQuads = maxQuadsInSlice;
+        }
+
+        int newPackedSlices = (solidSlices & 0xF) | ((cutoutSlices & 0xF) << 4) | ((translucentSlices & 1) << 8);
+        int oldPackedSlices = this.section2sliceCounts.put(sectionKey, newPackedSlices);
+        this.regionSolidSliceCounts[regionId] += solidSlices - (oldPackedSlices & 0xF);
+        this.regionCutoutSliceCounts[regionId] += cutoutSlices - ((oldPackedSlices >>> 4) & 0xF);
+        this.regionTranslucentSliceCounts[regionId] += translucentSlices - ((oldPackedSlices >>> 8) & 1);
+
+        if (this.sectionTimeCallback != null) {
+            int localSectionIdx = LocalSectionIndex.pack(
+                    section.getChunkX() & 7,
+                    section.getChunkY() & 3,
+                    section.getChunkZ() & 7
+            );
+            int timeDelta = isFirstUpload
+                    ? (int) Math.max(0L, System.currentTimeMillis() - this.regionManager.getRegionCreationTimeMs(regionId))
+                    : -1;
+            this.sectionTimeCallback.onSectionTimeUpdated(regionId, localSectionIdx, timeDelta);
+        }
+
+        long baseMetadata = regionManager.setSectionData(sectionIdx);
+        long metadata = baseMetadata;
         boolean hideSectionBitSet = this.hiddenSectionKeys.contains(sectionKey);
         Vector3i min = output.min();
         Vector3i size = output.size();
@@ -244,6 +337,16 @@ public class SectionManager {
                     MemoryUtil.memPutInt(metadata, (trIdx != -1 ? trIdx * quadVertexSize : -1));
                 }
             }
+        } else {
+            MemoryUtil.memPutInt(metadata, -1);
+        }
+
+        MemoryUtil.memPutInt(baseMetadata + 40, 0);
+        MemoryUtil.memPutInt(baseMetadata + 44, 0);
+        long solidMetadata = baseMetadata + 48;
+        for (int i = 0; i < 4; i++) {
+            int solidGeo = (output.solidOffsets()[i * 2] & 0xffff) | ((output.solidOffsets()[i * 2 + 1] & 0xffff) << 16);
+            MemoryUtil.memPutInt(solidMetadata + i * 4L, solidGeo);
         }
     }
 
@@ -274,6 +377,22 @@ public class SectionManager {
     private void deleteSection(long sectionKey) {
         int sectionIdx = this.section2id.remove(sectionKey);
         if (sectionIdx != -1) {
+            int regionId = sectionIdx >>> 8;
+            int oldPackedSlices = this.section2sliceCounts.remove(sectionKey);
+            if (oldPackedSlices != 0) {
+                this.regionSolidSliceCounts[regionId] = Math.max(0, this.regionSolidSliceCounts[regionId] - (oldPackedSlices & 0xF));
+                this.regionCutoutSliceCounts[regionId] = Math.max(0, this.regionCutoutSliceCounts[regionId] - ((oldPackedSlices >>> 4) & 0xF));
+                this.regionTranslucentSliceCounts[regionId] = Math.max(0, this.regionTranslucentSliceCounts[regionId] - ((oldPackedSlices >>> 8) & 1));
+            }
+            if (this.sectionTimeCallback != null) {
+                int localSectionIdx = LocalSectionIndex.pack(
+                        SectionPos.x(sectionKey) & 7,
+                        SectionPos.y(sectionKey) & 3,
+                        SectionPos.z(sectionKey) & 7
+                );
+                this.sectionTimeCallback.onSectionTimeUpdated(regionId, localSectionIdx, -1);
+            }
+
             int terrainIndex = this.section2terrain.remove(sectionKey);
             if (terrainIndex != -1) {
                 this.terrainAreana.free(terrainIndex);

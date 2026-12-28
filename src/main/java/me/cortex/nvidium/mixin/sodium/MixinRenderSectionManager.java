@@ -6,6 +6,7 @@ import me.cortex.nvidium.sodiumCompat.*;
 import net.caffeinemc.mods.sodium.client.render.chunk.*;
 import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegionManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.translucent_sorting.SortBehavior;
+import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkMeshFormats;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -20,10 +21,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.ArrayList;
 import java.util.Collection;
 
-@Mixin(value = RenderSectionManager.class, remap = false, priority = 1500) // Ensure priority over Iris so it doesn't hijack our ChunkVertexFormat
+@Mixin(value = RenderSectionManager.class, remap = false, priority = 1500)
 public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     @Shadow @Final private RenderRegionManager regions;
     @Unique private NvidiumWorldRenderer renderer;
+    @Unique private ChunkVertexType activeVertexType;
 
     @Unique
     private static void updateNvidiumIsEnabled() {
@@ -34,29 +36,34 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     private void init(ClientLevel level, int renderDistance, SortBehavior sortBehavior, CallbackInfo ci) {
         updateNvidiumIsEnabled();
         if (Nvidium.IS_ENABLED) {
-            if (renderer != null)
+            if (renderer != null) {
                 throw new IllegalStateException("Cannot have multiple world renderers");
-            renderer = new NvidiumWorldRenderer();
-            ((INvidiumWorldRendererSetter)regions).setWorldRenderer(renderer);
+            }
+            boolean irisMode = IrisCheck.shouldUseIrisTerrainPath();
+            ChunkVertexType chosenType = this.activeVertexType != null
+                    ? this.activeVertexType
+                    : IrisCheck.resolveChunkVertexType(ChunkMeshFormats.COMPACT);
+            int stride = chosenType.getVertexFormat().getVertexSize();
+            renderer = new NvidiumWorldRenderer(irisMode, stride);
+            ((INvidiumWorldRendererSetter) regions).setWorldRenderer(renderer);
         }
     }
 
     @ModifyArg(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/executor/ChunkBuilder;<init>(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/caffeinemc/mods/sodium/client/render/chunk/vertex/format/ChunkVertexType;)V", remap = true), index = 1)
     private ChunkVertexType modifyVertexType(ChunkVertexType vertexType) {
         updateNvidiumIsEnabled();
-        if (Nvidium.IS_ENABLED && !Nvidium.config.use_sodium_vertex_format) {
-            return NvidiumCompactChunkVertex.INSTANCE;
+        if (Nvidium.IS_ENABLED) {
+            this.activeVertexType = IrisCheck.resolveChunkVertexType(vertexType);
+            return this.activeVertexType;
         }
+        this.activeVertexType = vertexType;
         return vertexType;
     }
 
-
     @Inject(method = "destroy", at = @At("TAIL"))
     private void destroy(CallbackInfo ci) {
-        if (Nvidium.IS_ENABLED) {
-            if (renderer == null)
-                throw new IllegalStateException("Pipeline already destroyed");
-            ((INvidiumWorldRendererSetter)regions).setWorldRenderer(null);
+        if (renderer != null) {
+            ((INvidiumWorldRendererSetter) regions).setWorldRenderer(null);
             renderer.delete();
             renderer = null;
         }
@@ -64,7 +71,7 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Redirect(method = "onSectionRemoved", at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/RenderSection;delete()V"))
     private void deleteSection(RenderSection section) {
-        if (Nvidium.IS_ENABLED) {
+        if (Nvidium.IS_ENABLED && renderer != null) {
             if (Nvidium.config.region_keep_distance == 32 ||
                     Nvidium.config.region_keep_distance <= Minecraft.getInstance().options.getEffectiveRenderDistance()) {
                 renderer.deleteSection(section);
@@ -75,7 +82,7 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Inject(method = "getDebugStrings", at = @At("HEAD"), cancellable = true)
     private void redirectDebug(CallbackInfoReturnable<Collection<String>> cir) {
-        if (Nvidium.IS_ENABLED) {
+        if (Nvidium.IS_ENABLED && renderer != null) {
             var debugStrings = new ArrayList<String>();
             renderer.addDebugInfo(debugStrings);
             cir.setReturnValue(debugStrings);

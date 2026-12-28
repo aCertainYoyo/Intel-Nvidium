@@ -152,6 +152,27 @@ public class VkRenderDevice {
         }
     }
 
+    public void beginDepthOnlyRendering(VkCommandBuffer commandBuffer, int width, int height, VulkanGpuTextureView depthView) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkRenderingAttachmentInfo depthAttachmentInfo = VkRenderingAttachmentInfo.calloc(stack)
+                    .sType$Default()
+                    .imageView(depthView.vkImageView())
+                    .imageLayout(VK_IMAGE_LAYOUT_GENERAL)
+                    .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
+                    .storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+
+            VkRenderingInfo renderingInfo = VkRenderingInfo.calloc(stack)
+                    .sType$Default()
+                    .layerCount(1)
+                    .viewMask(0)
+                    .pDepthAttachment(depthAttachmentInfo);
+            renderingInfo.renderArea().offset().set(0, 0);
+            renderingInfo.renderArea().extent().set(width, height);
+
+            KHRDynamicRendering.vkCmdBeginRenderingKHR(commandBuffer, renderingInfo);
+        }
+    }
+
     public void endRendering(VkCommandBuffer commandBuffer) {
         KHRDynamicRendering.vkCmdEndRenderingKHR(commandBuffer);
     }

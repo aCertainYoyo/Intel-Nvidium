@@ -39,6 +39,7 @@ public final class IntelGpuCapabilities {
     public final boolean supportsRepresentativeFragmentTest;
 
     public final long maxStorageBufferRange;
+    public final long maxTexelBufferElements;
     public final long deviceLocalMemoryBytes;
 
     private IntelGpuCapabilities(
@@ -59,6 +60,7 @@ public final class IntelGpuCapabilities {
             boolean supportsFragmentBarycentric,
             boolean supportsRepresentativeFragmentTest,
             long maxStorageBufferRange,
+            long maxTexelBufferElements,
             long deviceLocalMemoryBytes
     ) {
         this.vendorId = vendorId;
@@ -89,6 +91,7 @@ public final class IntelGpuCapabilities {
         this.supportsFragmentBarycentric = supportsFragmentBarycentric;
         this.supportsRepresentativeFragmentTest = supportsRepresentativeFragmentTest;
         this.maxStorageBufferRange = maxStorageBufferRange;
+        this.maxTexelBufferElements = maxTexelBufferElements > 0 ? maxTexelBufferElements : 65_536L;
         this.deviceLocalMemoryBytes = deviceLocalMemoryBytes;
     }
 
@@ -122,6 +125,7 @@ public final class IntelGpuCapabilities {
             int deviceType = coreProps.deviceType();
             String deviceName = coreProps.deviceNameString();
             long maxSsboRange = Integer.toUnsignedLong(coreProps.limits().maxStorageBufferRange());
+            long maxTexelElements = Integer.toUnsignedLong(coreProps.limits().maxTexelBufferElements());
 
             boolean hasSparseGraphicsQueue = checkHasSparseGraphicsQueue(physicalDevice, stack);
             long deviceLocalBytes = IntelMemoryBudget.queryTotalDeviceLocalBytes(physicalDevice);
@@ -146,6 +150,7 @@ public final class IntelGpuCapabilities {
                     supportsBarycentricFeature,
                     supportsRepresentativeFragFeature,
                     maxSsboRange,
+                    maxTexelElements,
                     deviceLocalBytes
             );
         }
