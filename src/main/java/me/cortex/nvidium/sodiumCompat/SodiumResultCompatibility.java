@@ -7,8 +7,6 @@ import net.caffeinemc.mods.sodium.client.model.quad.properties.ModelQuadFacing;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import net.caffeinemc.mods.sodium.client.render.chunk.data.BuiltSectionMeshParts;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
-import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkMeshFormats;
-import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.impl.CompactChunkVertex;
 import net.caffeinemc.mods.sodium.client.util.NativeBuffer;
 import net.minecraft.client.Minecraft;
 import org.joml.Vector3i;
@@ -17,50 +15,41 @@ import org.lwjgl.system.MemoryUtil;
 public class SodiumResultCompatibility {
 
     public static RepackagedSectionOutput repackage(ChunkBuildOutput result, int formatSize) {
-        int geometryBytes = result.meshes.values().stream().mapToInt(a->a.getVertexData().getLength()).sum();
+        return repackage(result, formatSize, IrisCheck.shouldUseIrisTerrainPath());
+    }
+
+    public static RepackagedSectionOutput repackage(ChunkBuildOutput result, int formatSize, boolean forceQuadSortedTranslucent) {
+        int geometryBytes = result.meshes.values().stream().mapToInt(a -> a.getVertexData().getLength()).sum();
         var output = new NativeBuffer(geometryBytes);
         var offsets = new int[8];
+        var solidOffsets = new int[8];
         var min = new Vector3i(2000);
         var max = new Vector3i(-2000);
-        packageSectionGeometry(formatSize, output, offsets, result, min, max);
+        packageSectionGeometry(formatSize, forceQuadSortedTranslucent, output, offsets, solidOffsets, result, min, max);
 
         Vector3i size;
         {
-            min.x = Math.max(min.x, 0);
-            min.y = Math.max(min.y, 0);
-            min.z = Math.max(min.z, 0);
-            min.x = Math.min(min.x, 15);
-            min.y = Math.min(min.y, 15);
-            min.z = Math.min(min.z, 15);
+            min.x = Math.clamp(min.x, 0, 15);
+            min.y = Math.clamp(min.y, 0, 15);
+            min.z = Math.clamp(min.z, 0, 15);
 
-            max.x = Math.min(max.x, 16);
-            max.y = Math.min(max.y, 16);
-            max.z = Math.min(max.z, 16);
-            max.x = Math.max(max.x, 0);
-            max.y = Math.max(max.y, 0);
-            max.z = Math.max(max.z, 0);
+            max.x = Math.clamp(max.x, 0, 16);
+            max.y = Math.clamp(max.y, 0, 16);
+            max.z = Math.clamp(max.z, 0, 16);
 
-            size =  new Vector3i(max.x - min.x - 1, max.y - min.y - 1, max.z - min.z - 1);
-
-            size.x = Math.min(15, Math.max(size.x, 0));
-            size.y = Math.min(15, Math.max(size.y, 0));
-            size.z = Math.min(15, Math.max(size.z, 0));
+            size = new Vector3i(max.x - min.x - 1, max.y - min.y - 1, max.z - min.z - 1);
+            size.x = Math.clamp(size.x, 0, 15);
+            size.y = Math.clamp(size.y, 0, 15);
+            size.z = Math.clamp(size.z, 0, 15);
         }
-        var repackagedGeometry = new RepackagedSectionOutput((geometryBytes/formatSize)/4, output, offsets, min, size);
-        //NvidiumGeometryReencoder.transpileGeometry(repackagedGeometry);
-        return repackagedGeometry;
+        return new RepackagedSectionOutput((geometryBytes / formatSize) / 4, formatSize, output, offsets, solidOffsets, min, size);
     }
 
-
-    private static void copyQuad(long from, long too) {
-        //Quads are 64 bytes big using NvidiumCompactChunkVertex otherwise 80 bytes using CompactChunkVertex
-        long quadSize = Nvidium.config.use_sodium_vertex_format ?
-                CompactChunkVertex.STRIDE * 4 :
-                NvidiumCompactChunkVertex.STRIDE * 4;
-        MemoryUtil.memCopy(from, too, quadSize);
+    private static void copyQuad(long from, long to, int formatSize) {
+        MemoryUtil.memCopy(from, to, 4L * formatSize);
     }
 
-    private static int[] computeRanges(int[] segments) {
+    public static int[] computeRanges(int[] segments) {
         var ranges = new int[14];
 
         int offset = 0;
@@ -78,28 +67,39 @@ public class SodiumResultCompatibility {
     }
 
     private static int copyRange(BuiltSectionMeshParts meshData, int offset, int count, long dst, int formatSize, Vector3i min, Vector3i max) {
+        if (count <= 0) {
+            return 0;
+        }
         long src = MemoryUtil.memAddress(meshData.getVertexData().getDirectBuffer()) + (long) offset * formatSize;
         MemoryUtil.memCopy(src, dst, (long) count * formatSize);
 
-        //Update the meta bits of the model format
         for (int j = 0; j < count; j++) {
             long base = dst + (long) j * formatSize;
-            updateSectionBounds(min, max, base);
+            updateSectionBounds(min, max, base, formatSize);
         }
 
         return count / 4;
     }
 
-    //Everything is /6*4 cause its in indices and we want verticies
-    private static void packageSectionGeometry(int formatSize, NativeBuffer output, int[] outOffsets, ChunkBuildOutput result, Vector3i min, Vector3i max) {
+    private static void packageSectionGeometry(
+            int formatSize,
+            boolean forceQuadSortedTranslucent,
+            NativeBuffer output,
+            int[] outOffsets,
+            int[] outSolidOffsets,
+            ChunkBuildOutput result,
+            Vector3i min,
+            Vector3i max
+    ) {
         int offset = 0;
         long outPtr = MemoryUtil.memAddress(output.getDirectBuffer());
 
-        //Do translucent first
         var translucentData = result.meshes.get(DefaultTerrainRenderPasses.TRANSLUCENT);
+        boolean copyUnsortedTranslucent = !forceQuadSortedTranslucent
+                && (Nvidium.config.translucency_sorting_level == TranslucencySortingLevel.SODIUM
+                || Nvidium.config.translucency_sorting_level == TranslucencySortingLevel.NONE);
 
-        // If we are using sodium translucency sorting, we don't need to sort quads
-        if (translucentData != null && Nvidium.config.translucency_sorting_level == TranslucencySortingLevel.SODIUM) {
+        if (translucentData != null && copyUnsortedTranslucent) {
             var translucentRanges = computeRanges(translucentData.getVertexSegments());
             for (int i = 0; i < ModelQuadFacing.COUNT; i++) {
                 offset += copyRange(
@@ -113,25 +113,27 @@ public class SodiumResultCompatibility {
                 );
             }
         } else if (translucentData != null) {
-            //NOTE: mutates the input translucent geometry
-            var cameraPos = Minecraft.getInstance().gameRenderer.mainCamera().position();
+            double camX = 0.0;
+            double camY = 0.0;
+            double camZ = 0.0;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
+                var cameraPos = mc.gameRenderer.mainCamera().position();
+                camX = cameraPos.x;
+                camY = cameraPos.y;
+                camZ = cameraPos.z;
+            }
 
-            float cpx = (float) (cameraPos.x - (result.section.getChunkX()<<4));
-            float cpy = (float) (cameraPos.y - (result.section.getChunkY()<<4));
-            float cpz = (float) (cameraPos.z - (result.section.getChunkZ()<<4));
+            float cpx = (float) (camX - (result.section.getChunkX() << 4));
+            float cpy = (float) (camY - (result.section.getChunkY() << 4));
+            float cpz = (float) (camZ - (result.section.getChunkZ() << 4));
 
-            {//Project the camera pos onto the bounding outline of the chunk (-8 -> 24 for each axis)
-                float len = (float) Math.sqrt(cpx*cpx + cpy*cpy + cpz*cpz);
-                cpx *= 1/len;
-                cpy *= 1/len;
-                cpz *= 1/len;
-
-                //The max range of the camera can be is like 32 blocks away so just use that
-                len = Math.min(len, 32);
-
-                cpx *= len;
-                cpy *= len;
-                cpz *= len;
+            float len = (float) Math.sqrt(cpx * cpx + cpy * cpy + cpz * cpz);
+            if (len > 1e-4f) {
+                float scale = Math.min(len, 32.0f) / len;
+                cpx *= scale;
+                cpy *= scale;
+                cpz *= scale;
             }
 
             int quadCount = translucentData.getVertexData().getLength() / (formatSize * 4);
@@ -151,47 +153,31 @@ public class SodiumResultCompatibility {
                 float cx = 0;
                 float cy = 0;
                 float cz = 0;
-                //Update the meta bits of the model format
                 for (int j = 0; j < count; j++) {
                     long base = src + (long) j * formatSize;
 
-                    float x, y, z;
-                    if (Nvidium.config.use_sodium_vertex_format) {
-                        int hi = MemoryUtil.memGetInt(base);
-                        int lo = MemoryUtil.memGetInt(base + 4);
-
-                        x = scalePos((((hi >>  0) & 0x3FF) << 10) | ((lo >>  0) & 0x3FF));
-                        y = scalePos((((hi >> 10) & 0x3FF) << 10) | ((lo >> 10) & 0x3FF));
-                        z = scalePos((((hi >> 20) & 0x3FF) << 10) | ((lo >> 20) & 0x3FF));
-
-                    } else {
-                        x = decodePosition(MemoryUtil.memGetShort(base));
-                        y = decodePosition(MemoryUtil.memGetShort(base + 2));
-                        z = decodePosition(MemoryUtil.memGetShort(base + 4));
-                    }
-                    updateSectionBounds(min, max, base);
+                    float x = decodeVertexX(base, formatSize);
+                    float y = decodeVertexY(base, formatSize);
+                    float z = decodeVertexZ(base, formatSize);
+                    updateSectionBounds(min, max, x, y, z);
 
                     cx += x;
                     cy += y;
                     cz += z;
 
-                    if ((j&3) == 3) {
-                        //Compute the center point of the vertex
-                        cx *= 1 / 4f;
-                        cy *= 1 / 4f;
-                        cz *= 1 / 4f;
+                    if ((j & 3) == 3) {
+                        cx *= 0.25f;
+                        cy *= 0.25f;
+                        cz *= 0.25f;
 
-                        //Distance to camera
-                        float dx = cx-cpx;
-                        float dy = cy-cpy;
-                        float dz = cz-cpz;
+                        float dx = cx - cpx;
+                        float dy = cy - cpy;
+                        float dz = cz - cpz;
 
-                        float dist = dx*dx + dy*dy + dz*dz;
+                        float dist = dx * dx + dy * dy + dz * dz;
+                        int sortDistance = (int) (dist * (1 << 12));
 
-                        int sortDistance = (int) (dist*(1<<12));
-
-                        //We pack the sorting data
-                        long packedSortingData = (((long)sortDistance)<<32)|((((long) j>>2)<<3)|i);
+                        long packedSortingData = (((long) sortDistance) << 32) | ((((long) j >> 2) << 3) | i);
                         sortingData[quadId++] = packedSortingData;
 
                         cx = 0;
@@ -202,31 +188,34 @@ public class SodiumResultCompatibility {
             }
 
             if (quadId != sortingData.length) {
-                throw new IllegalStateException();
+                throw new IllegalStateException("Expected " + sortingData.length + " translucent quads, packed " + quadId);
             }
 
             LongArrays.radixSort(sortingData);
 
             for (int i = 0; i < sortingData.length; i++) {
                 long data = sortingData[i];
-                copyQuad(srcs[(int) (data&7)] + ((data>>3)&((1L<<29)-1))*4*formatSize, outPtr + ((sortingData.length-1)-i) * 4L * formatSize);
+                long quadSrc = srcs[(int) (data & 7)] + ((data >> 3) & ((1L << 29) - 1)) * 4L * formatSize;
+                long quadDst = outPtr + ((sortingData.length - 1) - i) * 4L * formatSize;
+                copyQuad(quadSrc, quadDst, formatSize);
             }
             offset += quadCount;
         }
 
         outOffsets[7] = offset;
+        outSolidOffsets[7] = 0;
 
-        var solid  = result.meshes.get(DefaultTerrainRenderPasses.SOLID);
+        var solid = result.meshes.get(DefaultTerrainRenderPasses.SOLID);
         var cutout = result.meshes.get(DefaultTerrainRenderPasses.CUTOUT);
 
-        //Do all but translucent
         var solidRanges = solid != null ? computeRanges(solid.getVertexSegments()) : null;
         var cutoutRanges = cutout != null ? computeRanges(cutout.getVertexSegments()) : null;
 
         for (int i = 0; i < ModelQuadFacing.COUNT; i++) {
             int poff = offset;
+            int solidCount = 0;
             if (solid != null) {
-                offset += copyRange(
+                solidCount = copyRange(
                         solid,
                         solidRanges[i * 2],
                         solidRanges[i * 2 + 1],
@@ -235,6 +224,7 @@ public class SodiumResultCompatibility {
                         min,
                         max
                 );
+                offset += solidCount;
             }
             if (cutout != null) {
                 offset += copyRange(
@@ -247,43 +237,60 @@ public class SodiumResultCompatibility {
                         max
                 );
             }
+            outSolidOffsets[i] = (short) solidCount;
             outOffsets[i] = (short) (offset - poff);
         }
 
-        if (offset*4*formatSize != output.getLength()) {
-            throw new IllegalStateException("Nvidium bad build result got " + offset*4*formatSize + " instead of " + output.getLength() + " at " +
+        if (offset * 4 * formatSize != output.getLength()) {
+            throw new IllegalStateException("Intel-Nvidium bad build result got " + offset * 4 * formatSize + " instead of " + output.getLength() + " at " +
                     result.section.getChunkX() + " " + result.section.getChunkY() + " " + result.section.getChunkZ());
         }
     }
 
+    public static float decodeVertexX(long vertex, int formatSize) {
+        if (formatSize != NvidiumCompactChunkVertex.STRIDE) {
+            int hi = MemoryUtil.memGetInt(vertex);
+            int lo = MemoryUtil.memGetInt(vertex + 4);
+            return scalePos((((hi >> 0) & 0x3FF) << 10) | ((lo >> 0) & 0x3FF));
+        }
+        return decodePosition(MemoryUtil.memGetShort(vertex));
+    }
+
+    public static float decodeVertexY(long vertex, int formatSize) {
+        if (formatSize != NvidiumCompactChunkVertex.STRIDE) {
+            int hi = MemoryUtil.memGetInt(vertex);
+            int lo = MemoryUtil.memGetInt(vertex + 4);
+            return scalePos((((hi >> 10) & 0x3FF) << 10) | ((lo >> 10) & 0x3FF));
+        }
+        return decodePosition(MemoryUtil.memGetShort(vertex + 2));
+    }
+
+    public static float decodeVertexZ(long vertex, int formatSize) {
+        if (formatSize != NvidiumCompactChunkVertex.STRIDE) {
+            int hi = MemoryUtil.memGetInt(vertex);
+            int lo = MemoryUtil.memGetInt(vertex + 4);
+            return scalePos((((hi >> 20) & 0x3FF) << 10) | ((lo >> 20) & 0x3FF));
+        }
+        return decodePosition(MemoryUtil.memGetShort(vertex + 4));
+    }
 
     private static float decodePosition(short v) {
-        return Short.toUnsignedInt(v)*(1f/2048.0f)-8.0f;
+        return Short.toUnsignedInt(v) * (1f / 2048.0f) - 8.0f;
     }
 
     private static float scalePos(int pos) {
-        float vertexScale = 32f / (float)((1<<20)-1);
-        return (((float)pos) * vertexScale) - 8;
+        float vertexScale = 32f / (float) ((1 << 20) - 1);
+        return (((float) pos) * vertexScale) - 8.0f;
     }
 
-    private static void updateSectionBounds(Vector3i min, Vector3i max, long vertex) {
-        float x, y, z;
-
-        if (Nvidium.config.use_sodium_vertex_format) {
-            int hi = MemoryUtil.memGetInt(vertex);
-            int lo = MemoryUtil.memGetInt(vertex + 4);
-
-            x = scalePos((((hi >>  0) & 0x3FF) << 10) | ((lo >>  0) & 0x3FF));
-            y = scalePos((((hi >> 10) & 0x3FF) << 10) | ((lo >> 10) & 0x3FF));
-            z = scalePos((((hi >> 20) & 0x3FF) << 10) | ((lo >> 20) & 0x3FF));
-
-        } else {
-            x = decodePosition(MemoryUtil.memGetShort(vertex));
-            y = decodePosition(MemoryUtil.memGetShort(vertex + 2));
-            z = decodePosition(MemoryUtil.memGetShort(vertex + 4));
-        }
-
-        updateSectionBounds(min, max, x, y, z);
+    private static void updateSectionBounds(Vector3i min, Vector3i max, long vertex, int formatSize) {
+        updateSectionBounds(
+                min,
+                max,
+                decodeVertexX(vertex, formatSize),
+                decodeVertexY(vertex, formatSize),
+                decodeVertexZ(vertex, formatSize)
+        );
     }
 
     private static void updateSectionBounds(Vector3i min, Vector3i max, float x, float y, float z) {

@@ -2,18 +2,22 @@ package me.cortex.nvidium;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import it.unimi.dsi.fastutil.ints.*;
 import me.cortex.nvidium.config.StatisticsLoggingLevel;
 import me.cortex.nvidium.config.TranslucencySortingLevel;
+import me.cortex.nvidium.iris.IrisVulkanPipeline;
 import me.cortex.nvidium.managers.RegionManager;
 import me.cortex.nvidium.managers.RegionVisibilityTracker;
 import me.cortex.nvidium.managers.SectionManager;
 import me.cortex.nvidium.mixin.minecraft.FrontendCommandEncoderAccessor;
 import me.cortex.nvidium.mixin.minecraft.TextureAtlasAccessor;
 import me.cortex.nvidium.renderers.*;
+import me.cortex.nvidium.sodiumCompat.IrisCheck;
 import me.cortex.nvidium.util.*;
 import me.cortex.nvidium.vk.VkRenderDevice;
 import me.cortex.nvidium.vk.buffers.VkDeviceOnlyMappedBuffer;
@@ -21,8 +25,11 @@ import me.cortex.nvidium.vk.shader.VkPipelineLayout;
 import net.caffeinemc.mods.sodium.client.SodiumClientMod;
 import net.caffeinemc.mods.sodium.client.gpu.GPULimits;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
+import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderer;
+import net.caffeinemc.mods.sodium.client.render.chunk.UniformBufferManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.impl.CompactChunkVertex;
+import net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform;
 import net.caffeinemc.mods.sodium.client.render.viewport.Viewport;
 import net.caffeinemc.mods.sodium.client.util.FogParameters;
 import net.minecraft.client.Minecraft;
@@ -59,6 +66,7 @@ public class RenderPipeline {
     private TemporalTerrainRasterizer temporalRasterizer;
     private TranslucentTerrainRasterizer translucencyTerrainRasterizer;
     private MdiMeshletExpanderPhase mdiExpander;
+    private final IrisVulkanPipeline irisPipeline;
     public final RegionVisibilityTracker regionVisibilityTracking;
 
     private static final int SCENE_SIZE = (int) alignUp(
@@ -114,6 +122,10 @@ public class RenderPipeline {
     private final Statistics stats;
 
     public RenderPipeline(VkRenderDevice device, UploadingBufferStream uploadStream, DownloadTaskStream downloadStream, SectionManager sectionManager) {
+        this(device, uploadStream, downloadStream, sectionManager, false);
+    }
+
+    public RenderPipeline(VkRenderDevice device, UploadingBufferStream uploadStream, DownloadTaskStream downloadStream, SectionManager sectionManager, boolean irisMode) {
         this.device = device;
         this.uploadStream = uploadStream;
         this.downloadStream = downloadStream;
@@ -259,6 +271,9 @@ public class RenderPipeline {
         this.regionVisibilityTracker = new BitSet(maxRegions);
         this.regionVisibilityTracking = new RegionVisibilityTracker(device, layout, downloadStream, maxRegions);
         this.stats = new Statistics();
+        this.irisPipeline = (irisMode && IrisCheck.IRIS_LOADED)
+                ? new IrisVulkanPipeline(device, uploadStream, sectionManager)
+                : null;
 
         // Initialize transformationArray to identity matrices
         {
@@ -333,6 +348,7 @@ public class RenderPipeline {
 
         {
             boolean filled = false;
+            boolean disableFrustum = IrisCheck.shouldDisableFrustumCulling();
             long secVisStride = isMesh ? 256L : (256L * 4L);
             IntSortedSet regions = new IntAVLTreeSet();
             for (int i = 0; i < rm.maxRegionIndex(); i++) {
@@ -344,7 +360,7 @@ public class RenderPipeline {
                     continue;
                 }
 
-                if (rm.isRegionVisible(viewport, i)) {
+                if (disableFrustum || (viewport != null && rm.isRegionVisible(viewport, i))) {
                     regions.add(((rm.distance(i, chunkPos.x, chunkPos.y, chunkPos.z)) << 16) | i);
                     visibleRegions++;
                     regionVisibilityTracker.set(i);
@@ -382,6 +398,21 @@ public class RenderPipeline {
             regionMap = new short[regions.size()];
             if (visibleRegions == 0) {
                 prevRegionCount = 0;
+                if (this.irisPipeline != null) {
+                    this.irisPipeline.prepareMainPass(
+                            regionMap,
+                            0,
+                            chunkPos.x,
+                            chunkPos.y,
+                            chunkPos.z,
+                            IrisCheck.shouldDisableOcclusionCulling(),
+                            this.regionVisibility,
+                            this.sectionVisibility
+                    );
+                }
+                sectionManager.commitChanges();
+                uploadStream.commit();
+                TickableManager.TickAll();
                 return;
             }
 
@@ -510,6 +541,19 @@ public class RenderPipeline {
                 }
             }
             regionsToSort.clear();
+        }
+
+        if (this.irisPipeline != null) {
+            this.irisPipeline.prepareMainPass(
+                    regionMap,
+                    visibleRegions,
+                    chunkPos.x,
+                    chunkPos.y,
+                    chunkPos.z,
+                    IrisCheck.shouldDisableOcclusionCulling(),
+                    this.regionVisibility,
+                    this.sectionVisibility
+            );
         }
 
         sectionManager.commitChanges();
@@ -685,6 +729,211 @@ public class RenderPipeline {
                 Nvidium.USE_MESH_SHADER_PIPELINE ? translucencyCommandBuffer : mdiIndirectBuffer, terrainSampler, stage);
     }
 
+    public void prepareIrisShadowFrame(Viewport shadowViewport, double px, double py, double pz) {
+        if (this.irisPipeline == null) {
+            return;
+        }
+        this.irisPipeline.prepareShadowPass(shadowViewport, px, py, pz, this.regionVisibility);
+    }
+
+    public void renderIrisMainSolid(
+            TerrainRenderPass pass,
+            FrontendRenderPass renderPass,
+            ChunkRenderer chunkRenderer,
+            UniformBufferManager uniformBufferManager,
+            GpuSampler terrainSampler,
+            CameraTransform cameraTransform,
+            OitStage stage
+    ) {
+        if (this.irisPipeline == null || sectionManager.getRegionManager().regionCount() == 0) {
+            return;
+        }
+
+        if (this.irisPipeline.wasMainDispatchedInPrepare()) {
+            this.irisPipeline.drawMainCurrentPass(
+                    pass,
+                    renderPass,
+                    chunkRenderer,
+                    uniformBufferManager,
+                    terrainSampler,
+                    cameraTransform,
+                    stage,
+                    false
+            );
+            this.irisPipeline.finishMainOcclusionSwap();
+            this.prevRegionCount = this.visibleRegions;
+            return;
+        }
+
+        boolean isMesh = Nvidium.USE_MESH_SHADER_PIPELINE;
+        CommandEncoder commandEncoder = RenderSystem.getDevice().createCommandEncoder();
+        VulkanCommandEncoder vkCommandEncoder = (VulkanCommandEncoder) ((FrontendCommandEncoderAccessor) commandEncoder).nvidium$getCommandEncoderBackend();
+        VkCommandBuffer commandBuffer = vkCommandEncoder.commandBuffer();
+
+        // 1. Draw previous frame's visible SOLID terrain into Iris GBuffer attachments + mainDepth
+        this.irisPipeline.drawMainPrevPrimarySolid(
+                pass,
+                renderPass,
+                chunkRenderer,
+                uniformBufferManager,
+                terrainSampler,
+                cameraTransform,
+                stage
+        );
+
+        // 2. Pause Iris's classic VkRenderPass to run GPU hardware depth occlusion culling + compute builders
+        var paused = this.irisPipeline.pauseIrisWorldPass(renderPass, commandBuffer);
+        if (paused == null) {
+            return;
+        }
+
+        VulkanGpuTextureView mainDepth = (VulkanGpuTextureView) Minecraft.getInstance().gameRenderer.mainRenderTarget().getDepthTextureView();
+        int depthWidth = mainDepth.getWidth(0);
+        int depthHeight = mainDepth.getHeight(0);
+
+        if (this.visibleRegions > 0) {
+            device.beginDepthOnlyRendering(commandBuffer, depthWidth, depthHeight, mainDepth);
+            bindGraphicsPipelineState(commandBuffer);
+            regionRasterizer.raster(commandEncoder, commandBuffer, this.visibleRegions, true);
+            device.endRendering(commandBuffer);
+
+            if (isMesh) {
+                device.bufferBarrier(commandBuffer,
+                        VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                        regionVisibility
+                );
+            } else {
+                mdiExpander.resetSectionRasterCommand(commandBuffer, mdiIndirectBuffer);
+                device.bufferBarrier(commandBuffer,
+                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        regionVisibility, mdiIndirectBuffer
+                );
+                bindComputePipelineState(commandBuffer);
+                mdiExpander.dispatchSectionCull(commandBuffer, this.visibleRegions);
+                device.bufferBarrier(commandBuffer,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        mdiIndirectBuffer, mdiSectionWorklistBuffer, sectionVisibility
+                );
+            }
+
+            device.beginDepthOnlyRendering(commandBuffer, depthWidth, depthHeight, mainDepth);
+            bindGraphicsPipelineState(commandBuffer);
+            sectionRasterizer.raster(commandEncoder, commandBuffer, this.visibleRegions, mdiIndirectBuffer, true);
+            device.endRendering(commandBuffer);
+
+            device.bufferBarrier(commandBuffer,
+                    Nvidium.rasterWriteStageMask2(),
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    sectionVisibility
+            );
+
+            bindComputePipelineState(commandBuffer);
+            if (this.regionSortSize != 0) {
+                regionSectionSorter.dispatch(commandEncoder, commandBuffer, this.regionSortSize);
+                device.bufferBarrier(commandBuffer,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                        sectionManager.getRegionManager().sectionBuffer
+                );
+            }
+
+            cmdBufferBuilder.dispatch(commandEncoder, commandBuffer, this.visibleRegions);
+            device.bufferBarrier(commandBuffer,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                    sectionVisibility, regionVisibility, sectionManager.getRegionManager().sectionBuffer
+            );
+
+            this.irisPipeline.dispatchMainIndirect(commandBuffer, this.regionVisibility, this.sectionVisibility);
+
+            bindComputePipelineState(commandBuffer);
+            regionVisibilityTracking.computeVisibility(commandBuffer, this.visibleRegions);
+        }
+
+        this.prevRegionCount = this.visibleRegions;
+
+        // 3. Resume Iris's VkRenderPass with VK_ATTACHMENT_LOAD_OP_LOAD preserving GBuffer color + depth
+        this.irisPipeline.resumeIrisWorldPass(paused, commandBuffer);
+
+        // 4. Draw newly disoccluded temporal SOLID sections in the current frame
+        if (Nvidium.config.enable_temporal_coherence && this.visibleRegions > 0) {
+            this.irisPipeline.drawMainCurrentPass(
+                    pass,
+                    renderPass,
+                    chunkRenderer,
+                    uniformBufferManager,
+                    terrainSampler,
+                    cameraTransform,
+                    stage,
+                    true
+            );
+        }
+
+        this.irisPipeline.finishMainOcclusionSwap();
+    }
+
+    public void renderIrisMainPass(
+            TerrainRenderPass pass,
+            FrontendRenderPass renderPass,
+            ChunkRenderer chunkRenderer,
+            UniformBufferManager uniformBufferManager,
+            GpuSampler terrainSampler,
+            CameraTransform cameraTransform,
+            OitStage stage
+    ) {
+        if (this.irisPipeline == null) {
+            return;
+        }
+        this.irisPipeline.drawMainCurrentPass(
+                pass,
+                renderPass,
+                chunkRenderer,
+                uniformBufferManager,
+                terrainSampler,
+                cameraTransform,
+                stage,
+                false
+        );
+    }
+
+    public void renderIrisShadowPass(
+            TerrainRenderPass pass,
+            RenderPass renderPass,
+            ChunkRenderer chunkRenderer,
+            UniformBufferManager uniformBufferManager,
+            GpuSampler terrainSampler,
+            CameraTransform cameraTransform,
+            OitStage stage
+    ) {
+        if (this.irisPipeline == null) {
+            return;
+        }
+        this.irisPipeline.drawShadowPass(
+                pass,
+                renderPass,
+                chunkRenderer,
+                uniformBufferManager,
+                terrainSampler,
+                cameraTransform,
+                stage
+        );
+    }
+
     public void endFrame() {
         if (visibleRegions == 0) {
             return;
@@ -739,6 +988,9 @@ public class RenderPipeline {
         translucencyTerrainRasterizer.delete();
         if (mdiExpander != null) {
             mdiExpander.delete();
+        }
+        if (irisPipeline != null) {
+            irisPipeline.delete();
         }
         this.transformationArray.delete();
         this.originOffsetArray.delete();

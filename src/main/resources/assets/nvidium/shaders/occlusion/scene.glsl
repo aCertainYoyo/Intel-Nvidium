@@ -29,6 +29,9 @@ struct Section {
     ivec4 renderRanges;
     int   tranlucentQuadCount;
     int   translucencyDataIdx;
+    int   _pad0;
+    int   _pad1;
+    uvec4 solidRanges;
 };
 
 struct Region {

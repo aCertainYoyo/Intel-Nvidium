@@ -18,8 +18,14 @@ import static org.lwjgl.vulkan.VK10.vkCmdDrawIndexedIndirect;
 
 public class SectionRasterizer extends Phase {
     private final VkPipeline shader;
+    private final VkPipeline depthOnlyShader;
 
     public SectionRasterizer(int debug, boolean writeDepth, VkPipelineLayout layout) {
+        this.shader = compileVariant(debug, writeDepth, layout, false);
+        this.depthOnlyShader = compileVariant(0, false, layout, true);
+    }
+
+    private static VkPipeline compileVariant(int debug, boolean writeDepth, VkPipelineLayout layout, boolean depthOnly) {
         var builder = VkPipeline.make();
         if (Nvidium.USE_MESH_SHADER_PIPELINE) {
             builder.addSource(VkShaderType.TASK, Identifier.fromNamespaceAndPath("nvidium", "occlusion/section_raster/task.glsl"))
@@ -29,23 +35,31 @@ public class SectionRasterizer extends Phase {
             builder.addSource(VkShaderType.VERTEX, Identifier.fromNamespaceAndPath("nvidium", "mdi/section_raster.vert"))
                    .addSource(VkShaderType.FRAGMENT, Identifier.fromNamespaceAndPath("nvidium", "mdi/section_raster.frag"));
         }
-        shader = builder
-                .withLayout(layout)
-                .withColorTargetState(debug == 2
-                        ? ColorTargetState.DEFAULT
-                        : new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE)
-                )
+        builder.withLayout(layout);
+        if (depthOnly) {
+            builder.withNoColorTargets();
+        } else {
+            builder.withColorTargetState(debug == 2
+                    ? ColorTargetState.DEFAULT
+                    : new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE)
+            );
+        }
+        return builder
                 .withDepthTest(true)
-                .withDepthWrite(debug == 2 && writeDepth)
+                .withDepthWrite(debug == 2 && writeDepth && !depthOnly)
                 .withRepresentativeFragmentTest(debug == 0)
                 .compile();
     }
 
     public void raster(CommandEncoder commandEncoder, VkCommandBuffer commandBuffer, int regionCount, VkDeviceOnlyMappedBuffer mdiIndirectBuffer) {
+        raster(commandEncoder, commandBuffer, regionCount, mdiIndirectBuffer, false);
+    }
+
+    public void raster(CommandEncoder commandEncoder, VkCommandBuffer commandBuffer, int regionCount, VkDeviceOnlyMappedBuffer mdiIndirectBuffer, boolean depthOnly) {
         if (regionCount <= 0) {
             return;
         }
-        shader.bind(commandBuffer);
+        (depthOnly ? depthOnlyShader : shader).bind(commandBuffer);
         timing.begin(commandEncoder);
         if (Nvidium.USE_MESH_SHADER_PIPELINE) {
             vkCmdDrawMeshTasksEXT(commandBuffer, regionCount, 1, 1);
@@ -58,5 +72,6 @@ public class SectionRasterizer extends Phase {
     public void delete() {
         timing.free();
         shader.delete();
+        depthOnlyShader.delete();
     }
 }

@@ -2,6 +2,7 @@ package me.cortex.nvidium.mixin.minecraft;
 
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
+import com.mojang.renderpearl.backend.api.RenderPassBackend;
 import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
@@ -25,4 +26,7 @@ public interface FrontendRenderPassAccessor {
 
     @Accessor("uniforms")
     HashMap<String, Object> nvidium$getUniforms();
+
+    @Accessor("backend")
+    RenderPassBackend nvidium$getBackend();
 }

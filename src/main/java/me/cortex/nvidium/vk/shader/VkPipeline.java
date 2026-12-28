@@ -75,8 +75,9 @@ public class VkPipeline {
 
     public static class Builder {
         private final List<ShaderStage> sources = new ArrayList<>();
-        private ColorTargetState[] colorTargetStates;
+        private ColorTargetState[] colorTargetStates = new ColorTargetState[0];
         private VkPipelineLayout layout = null;
+        private long rawLayoutHandle = VK_NULL_HANDLE;
         private boolean representativeFragmentTest = false;
         private boolean depthTest = false;
         private boolean depthWrite = false;
@@ -123,8 +124,19 @@ public class VkPipeline {
             return this;
         }
 
+        public Builder withNoColorTargets() {
+            this.colorTargetStates = new ColorTargetState[0];
+            return this;
+        }
+
         public Builder withLayout(VkPipelineLayout layout) {
             this.layout = layout;
+            this.rawLayoutHandle = layout != null ? layout.layout() : VK_NULL_HANDLE;
+            return this;
+        }
+
+        public Builder withRawLayout(long rawLayoutHandle) {
+            this.rawLayoutHandle = rawLayoutHandle;
             return this;
         }
 
@@ -249,9 +261,10 @@ public class VkPipeline {
 
                 VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack)
                         .sType$Default();
+                long targetLayout = this.rawLayoutHandle != VK_NULL_HANDLE ? this.rawLayoutHandle : layout.layout();
                 pipelineInfo.get(0)
                         .pStages(stages)
-                        .layout(layout.layout())
+                        .layout(targetLayout)
                         .pViewportState(viewportState)
                         .pDynamicState(dynamicState)
                         .pRasterizationState(rasterizationState)
@@ -285,7 +298,7 @@ public class VkPipeline {
                     throw new RuntimeException("Failed to create graphics pipeline: " + result);
                 }
 
-                return new VkPipeline(pPipeline.get(0), shaderModules, layout.layout(), VK_PIPELINE_BIND_POINT_GRAPHICS);
+                return new VkPipeline(pPipeline.get(0), shaderModules, targetLayout, VK_PIPELINE_BIND_POINT_GRAPHICS);
             }
         }
 
@@ -321,7 +334,8 @@ public class VkPipeline {
                     stageInfo.pNext(subgroupReq.address());
                 }
 
-                pipelineInfo.get(0).layout(layout.layout());
+                long targetLayout = this.rawLayoutHandle != VK_NULL_HANDLE ? this.rawLayoutHandle : layout.layout();
+                pipelineInfo.get(0).layout(targetLayout);
 
                 LongBuffer pPipeline = stack.mallocLong(1);
                 int result = vkCreateComputePipelines(vkDevice, VK_NULL_HANDLE, pipelineInfo, null, pPipeline);
@@ -329,7 +343,7 @@ public class VkPipeline {
                     throw new RuntimeException("Failed to create compute pipeline: " + result);
                 }
 
-                return new VkPipeline(pPipeline.get(0), new long[]{shaderModule}, layout.layout(), VK_PIPELINE_BIND_POINT_COMPUTE);
+                return new VkPipeline(pPipeline.get(0), new long[]{shaderModule}, targetLayout, VK_PIPELINE_BIND_POINT_COMPUTE);
             }
         }
     }

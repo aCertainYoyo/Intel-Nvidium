@@ -111,6 +111,13 @@ public class MixinVulkanBackend {
             ))
     );
 
+    @Unique
+    private static final FeatureSet INTEL_DRAW_INDIRECT_COUNT_FEATURE = new FeatureSet(
+            "Intel-Nvidium Vulkan 1.2 drawIndirectCount",
+            Set.of(),
+            Set.of(new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "drawIndirectCount"))
+    );
+
     @ModifyArg(
             method = "createDevice(Lcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
             at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;<init>(Ljava/lang/String;Ljava/util/Collection;)V"),
@@ -232,6 +239,14 @@ public class MixinVulkanBackend {
                 Nvidium.SUPPORT_NV_representative_fragment_test = true;
             } else {
                 Nvidium.SUPPORT_NV_representative_fragment_test = false;
+            }
+
+            if (INTEL_DRAW_INDIRECT_COUNT_FEATURE.isSupported(vkPhys, supportedExtensions)) {
+                enabledFeatureSets.add(INTEL_DRAW_INDIRECT_COUNT_FEATURE);
+                Nvidium.SUPPORTS_DRAW_INDIRECT_COUNT = true;
+                Nvidium.LOGGER.info("Enabling Vulkan 1.2 drawIndirectCount for GPU-driven Iris indirect draws");
+            } else {
+                Nvidium.SUPPORTS_DRAW_INDIRECT_COUNT = false;
             }
 
             // Workgroup width for terrain mesh & command builder shaders is always 32 (cross-subgroup safe across SIMD8/16/32)

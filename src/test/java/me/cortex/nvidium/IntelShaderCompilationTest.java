@@ -1,7 +1,9 @@
 package me.cortex.nvidium;
 
 import me.cortex.nvidium.config.TranslucencySortingLevel;
+import me.cortex.nvidium.managers.SectionManager;
 import me.cortex.nvidium.sodiumCompat.NvidiumCompactChunkVertex;
+import me.cortex.nvidium.sodiumCompat.SodiumResultCompatibility;
 import me.cortex.nvidium.util.GlslPreprocessor;
 import me.cortex.nvidium.vk.shader.VkPipeline;
 import me.cortex.nvidium.vk.shader.VkShaderType;
@@ -9,6 +11,7 @@ import net.minecraft.client.renderer.ShaderDefines;
 import net.minecraft.resources.Identifier;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -217,7 +220,60 @@ public class IntelShaderCompilationTest {
             checkPure.run(VkShaderType.FRAGMENT, "mdi/terrain.frag", oitDefines("OIT_DEPTH_BOUNDS", true, true));
             checkPure.run(VkShaderType.FRAGMENT, "mdi/terrain.frag", oitDefines("OIT_TRANSMITTANCE", true, true));
             checkPure.run(VkShaderType.FRAGMENT, "mdi/terrain.frag", oitDefines("OIT_ACCUMULATE", false, true));
+
+            // Iris 1.12.3+ Vulkan GPU indirect command builders (must also compile as pure 32-bit SPIR-V on both Arc & Xe/UHD)
+            checkPure.run(VkShaderType.COMPUTE, "iris/iris_terrain_indirect.comp", ShaderDefines.builder());
+            checkPure.run(VkShaderType.COMPUTE, "iris/iris_shadow_indirect.comp", ShaderDefines.builder());
         }
+    }
+
+    @Test
+    void irisExtendedVertexDecodingAndSectionLayoutAreConsistent() {
+        assertEquals(64, SectionManager.SECTION_SIZE, "Section metadata must be 64-byte cache-line aligned");
+
+        // Test 36-byte Iris XHFPTerrainVertex 20-bit deinterleaved position decoding at (-7.5, 4.25, 19.75)
+        final int irisStride = 36;
+        final int posMax = 1 << 20;
+        float expectedX = -7.5f;
+        float expectedY = 4.25f;
+        float expectedZ = 19.75f;
+
+        int qx = ((int) (((8.0f + expectedX) / 32.0f) * posMax)) & 0xFFFFF;
+        int qy = ((int) (((8.0f + expectedY) / 32.0f) * posMax)) & 0xFFFFF;
+        int qz = ((int) (((8.0f + expectedZ) / 32.0f) * posMax)) & 0xFFFFF;
+
+        int hi = ((qx >>> 10) & 0x3FF) | (((qy >>> 10) & 0x3FF) << 10) | (((qz >>> 10) & 0x3FF) << 20);
+        int lo = (qx & 0x3FF) | ((qy & 0x3FF) << 10) | ((qz & 0x3FF) << 20);
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long vertexPtr = stack.nmalloc(4, irisStride);
+            MemoryUtil.memSet(vertexPtr, 0, irisStride);
+            MemoryUtil.memPutInt(vertexPtr, hi);
+            MemoryUtil.memPutInt(vertexPtr + 4L, lo);
+            // Verify byte 19 (_draw_id local section index) fits inside a_LightAndData without disturbing position
+            int localSecIdx = ((5 & 7) << 5) | ((3 & 7) << 2) | (2 & 3);
+            MemoryUtil.memPutInt(vertexPtr + 16L, (localSecIdx & 0xFF) << 24);
+
+            assertEquals(expectedX, SodiumResultCompatibility.decodeVertexX(vertexPtr, irisStride), 1e-3f);
+            assertEquals(expectedY, SodiumResultCompatibility.decodeVertexY(vertexPtr, irisStride), 1e-3f);
+            assertEquals(expectedZ, SodiumResultCompatibility.decodeVertexZ(vertexPtr, irisStride), 1e-3f);
+
+            int drawIdByte = Byte.toUnsignedInt(MemoryUtil.memGetByte(vertexPtr + 19L));
+            assertEquals(localSecIdx, drawIdByte);
+            assertEquals(5, (drawIdByte >>> 5) & 7);
+            assertEquals(2, drawIdByte & 3);
+            assertEquals(3, (drawIdByte >>> 2) & 7);
+        }
+
+        // Verify computeRanges maps ModelQuadFacing segments accurately
+        int[] segments = new int[14];
+        segments[0] = 16; segments[1] = 2; // 16 vertices on POS_Z (2)
+        segments[2] = 8;  segments[3] = 6; // 8 vertices on UNASSIGNED (6)
+        int[] ranges = SodiumResultCompatibility.computeRanges(segments);
+        assertEquals(0, ranges[2 * 2]);
+        assertEquals(16, ranges[2 * 2 + 1]);
+        assertEquals(16, ranges[6 * 2]);
+        assertEquals(8, ranges[6 * 2 + 1]);
     }
 
     @Test

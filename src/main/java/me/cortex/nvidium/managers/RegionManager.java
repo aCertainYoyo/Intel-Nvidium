@@ -335,6 +335,26 @@ public class RegionManager {
         return this.regions[regionId].key;
     }
 
+    public int getRegionCoordX(int regionId) {
+        var region = this.regions[regionId];
+        return region == null ? 0 : region.rx;
+    }
+
+    public int getRegionCoordY(int regionId) {
+        var region = this.regions[regionId];
+        return region == null ? 0 : region.ry;
+    }
+
+    public int getRegionCoordZ(int regionId) {
+        var region = this.regions[regionId];
+        return region == null ? 0 : region.rz;
+    }
+
+    public long getRegionCreationTimeMs(int regionId) {
+        var region = this.regions[regionId];
+        return region == null ? 0L : region.creationTimeMs;
+    }
+
     public void setRegionTransformId(int x, int y, int z, int id) {
         if (id < 0 || id >= MAX_TRANSFORMATION_COUNT) {
             throw new IllegalArgumentException("Transformation id out of bounds");
@@ -360,6 +380,7 @@ public class RegionManager {
         private final int rz;
         private final long key;
         private final int id;
+        private final long creationTimeMs;
 
         public int transformationId = 0;
 
@@ -386,6 +407,7 @@ public class RegionManager {
 
             this.key = SectionPos.asLong(rx, ry, rz);
             this.id = id;
+            this.creationTimeMs = System.currentTimeMillis();
 
             this.rx = rx;
             this.ry = ry;

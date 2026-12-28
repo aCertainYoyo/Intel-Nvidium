@@ -86,6 +86,17 @@ public class ConfigGuiBuilder implements ConfigEntryPoint {
         );
 
         page.addOption(
+                builder.createBooleanOption(Identifier.parse("nvidium:enable_iris_support"))
+                        .setName(Component.translatable("nvidium.options.enable_iris_support.name"))
+                        .setTooltip(Component.translatable("nvidium.options.enable_iris_support.tooltip"))
+                        .setDefaultValue(true)
+                        .setImpact(OptionImpact.HIGH)
+                        .setBinding(v -> store.getData().enable_iris_support = v, () -> store.getData().enable_iris_support)
+                        .setFlags(OptionFlag.REQUIRES_RENDERER_RELOAD)
+                        .setStorageHandler(this.saveConfig)
+        );
+
+        page.addOption(
                 builder.createIntegerOption(Identifier.parse("nvidium:region_keep_distace"))
                         .setName(Component.translatable("nvidium.options.region_keep_distance.name"))
                         .setTooltip(Component.translatable("nvidium.options.region_keep_distance.tooltip"))

@@ -33,6 +33,7 @@ public class Nvidium {
     public static boolean SUPPORT_SUBGROUP_SIZE_32_LOCK = false;
     public static boolean SUPPORT_NV_representative_fragment_test = false;
     public static boolean SUPPORT_VK_KHR_fragment_shader_barycentric = false;
+    public static boolean SUPPORTS_DRAW_INDIRECT_COUNT = false;
     public static int SUBGROUP_SIZE = 32;
 
     public static IntelGpuCapabilities GPU_CAPS = null;

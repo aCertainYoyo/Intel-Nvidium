@@ -11,6 +11,8 @@
   "nvidium.options.render_mode.compute_mdi": "Compute-MDI (Xe / UHD)",
   "nvidium.options.auto_prefer_vulkan.name": "Auto-Prefer Vulkan Backend",
   "nvidium.options.auto_prefer_vulkan.tooltip": "Automatically selects Minecraft 26.3's built-in Vulkan backend when Graphics API is set to Default, with safe fallback to OpenGL.",
+  "nvidium.options.enable_iris_support.name": "Iris Vulkan Shaderpack Support",
+  "nvidium.options.enable_iris_support.tooltip": "Keeps Intel-Nvidium active when an Iris 1.12.3+ Vulkan shader pack is enabled, feeding GPU-culled indirect terrain and shadow draws directly into Iris's ExtendedShader pipelines.",
   "nvidium.options.disable_sparse_buffers.name": "Force Contiguous VMA Arena",
   "nvidium.options.disable_sparse_buffers.tooltip": "Uses a contiguous VMA device buffer instead of Vulkan sparse buffer page binding (automatically enabled on integrated Intel GPUs).",
   "nvidium.options.region_keep_distance.name": "Region Keep Distance",

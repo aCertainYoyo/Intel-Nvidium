@@ -23,6 +23,7 @@ struct Section {
     int   translucencyDataIdx;
     int   _pad0;
     int   _pad1;
+    uvec4 solidRanges;
 };
 
 // Matches RenderPipeline SCENE_SIZE byte-for-byte in std140 without int64/int16/int8 types
