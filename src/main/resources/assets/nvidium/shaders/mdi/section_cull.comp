@@ -1,0 +1,85 @@
+#version 460
+
+#import <nvidium:mdi/mdi_scene.glsl>
+
+#define ADD_SIZE (0.1f)
+
+layout(local_size_x = 64) in;
+
+shared uint wgValidCount;
+shared uint wgBaseSlot;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint regionVisIdx = gl_WorkGroupID.x;
+
+    if (mdiRegionVisibility.data[regionVisIdx] == 0u) {
+        return;
+    }
+
+    if (lane == 0u) {
+        wgValidCount = 0u;
+        #ifdef STATISTICS_REGIONS
+        atomicAdd(mdiStats.data[0], 1u);
+        #endif
+    }
+    barrier();
+
+    uint regionId = mdiRegionIndices.data[regionVisIdx];
+    uvec4 regData = mdiRegionData.data[regionId];
+    uint sectionLimit = uint(unpackRegionCount32(regData) + 1);
+    uint baseSectionId = regionId << 8;
+
+    uint transformId = unpackRegionTransformId32(regData);
+    ivec3 chunkShift = (-chunkPosition.xyz) - unpackOriginOffsetId32(transformId);
+
+    // First pass: count active sections & update camera-in-section visibility history
+    uint localSlots[4];
+    uint localSectionIds[4];
+    uint localPayloads[4];
+    uint myCount = 0u;
+
+    for (uint i = 0u; i < 4u; i++) {
+        uint secOffset = lane + (i << 6);
+        if (secOffset >= sectionLimit) {
+            continue;
+        }
+        uint sectionId = baseSectionId | secOffset;
+        uint lastData = mdiSectionVisibility.data[sectionId] & 0xFFu;
+        ivec4 header = mdiSectionData.data[sectionId].header;
+
+        if (sectionEmpty(header) || (header.y & (1 << 17)) != 0) {
+            mdiSectionVisibility.data[sectionId] = 0u;
+            continue;
+        }
+
+        vec3 mins = vec3(header.xyz & 0xF) - ADD_SIZE;
+        vec3 maxs = mins + vec3((header.xyz >> 4) & 0xF) + 1.0f + (ADD_SIZE * 2.0f);
+        ivec3 chunk = ivec3(header.xyz) >> 8;
+        chunk.y &= 0x1ff;
+        chunk.y <<= 32 - 9;
+        chunk.y >>= 32 - 9;
+        vec3 cornerCopy = vec3((chunk + chunkShift) << 4) + subchunkOffset.xyz;
+
+        bool isInSection = all(lessThan(mins + cornerCopy, vec3(ADD_SIZE)))
+                        && all(lessThan(vec3(-ADD_SIZE), maxs + cornerCopy));
+        uint shiftedHistory = (lastData << 1) & 0xFFu;
+        mdiSectionVisibility.data[sectionId] = shiftedHistory | (isInSection ? 1u : 0u);
+
+        uint slot = atomicAdd(wgValidCount, 1u);
+        localSlots[myCount] = slot;
+        localSectionIds[myCount] = sectionId;
+        localPayloads[myCount] = shiftedHistory | 1u;
+        myCount++;
+    }
+    barrier();
+
+    if (lane == 0u && wgValidCount > 0u) {
+        wgBaseSlot = atomicAdd(mdiIndirect.words[MDI_CMD_SECTION_RASTER + 1u], wgValidCount);
+    }
+    barrier();
+
+    for (uint j = 0u; j < myCount; j++) {
+        mdiSectionWorklist.data[wgBaseSlot + localSlots[j]] = uvec2(localSectionIds[j], localPayloads[j]);
+    }
+}

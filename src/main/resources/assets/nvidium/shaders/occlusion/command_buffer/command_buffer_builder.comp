@@ -1,0 +1,134 @@
+#version 460
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define WORKGROUP_LANES 32
+#define SECTIONS_PER_LANE 8
+
+#import <nvidium:occlusion/scene.glsl>
+
+layout(local_size_x = WORKGROUP_LANES) in;
+
+shared uvec3 wgSectionPrefix[WORKGROUP_LANES];
+
+uint getReflectedTranslucentSectionId(uint sectionId) {
+    ivec4 header = sectionData.data[sectionId].header;
+    if (!sectionEmpty(header)) {
+        sectionId &= ~0xFFu;
+        sectionId |= uint((header.y >> 18) & 0xFF);
+    }
+    return sectionId;
+}
+
+bool hasTranslucentData(uint sectionId) {
+    return sectionData.data[sectionId].tranlucentQuadCount > 0;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint baseSectionId = uint(regionIndicies.data[gl_WorkGroupID.x]) << 8;
+
+    if (regionVisibility.data[gl_WorkGroupID.x] == uint8_t(0)) {
+        [[unroll]]
+        for (uint i = 0; i < SECTIONS_PER_LANE; i++) {
+            uint index = baseSectionId + lane * SECTIONS_PER_LANE + i;
+            sectionVisibility.data[index] = uint8_t(0);
+        }
+
+        if (lane == 0u) {
+            terrainCommandBuffer.data[gl_WorkGroupID.x] = uvec4(0);
+            translucencyCommandBuffer.data[(uint(regionCount) - gl_WorkGroupID.x) - 1u] = uvec4(0);
+            temporalCommandBuffer.data[gl_WorkGroupID.x] = uvec4(0);
+        }
+        return;
+    }
+
+    uvec3 renderCounts = uvec3(0);
+    [[unroll]]
+    for (uint i = 0; i < SECTIONS_PER_LANE; i++) {
+        uint visibilityIndex = baseSectionId + lane * SECTIONS_PER_LANE + i;
+        uint visibilityData = uint(sectionVisibility.data[visibilityIndex]);
+        if (visibilityData != 0u && sectionEmpty(sectionData.data[visibilityIndex].header)) {
+            sectionVisibility.data[visibilityIndex] = uint8_t(0);
+            visibilityData = 0u;
+        }
+
+        uint translucentVisibilityIndex = getReflectedTranslucentSectionId(visibilityIndex);
+        uint translucentVisibilityData = uint(sectionVisibility.data[translucentVisibilityIndex]);
+
+        renderCounts += uvec3(
+            uint((visibilityData & 1u) == 1u),
+            uint((translucentVisibilityData & 1u) == 1u && hasTranslucentData(translucentVisibilityIndex)),
+            uint((visibilityData & 3u) == 1u)
+        );
+    }
+
+    // Workgroup-wide prefix sum in SLM (SIMD8 / SIMD16 / SIMD32 independent on Intel GPUs)
+    wgSectionPrefix[lane] = renderCounts;
+    barrier();
+
+    uvec3 addend = (lane >= 1u) ? wgSectionPrefix[lane - 1u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 2u) ? wgSectionPrefix[lane - 2u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 4u) ? wgSectionPrefix[lane - 4u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 8u) ? wgSectionPrefix[lane - 8u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 16u) ? wgSectionPrefix[lane - 16u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    uvec3 totalSectionCount = wgSectionPrefix[WORKGROUP_LANES - 1];
+    uvec3 workId = wgSectionPrefix[lane] - renderCounts;
+
+    [[unroll]]
+    for (uint i = 0; i < SECTIONS_PER_LANE; i++) {
+        uint visibilityIndex = baseSectionId + lane * SECTIONS_PER_LANE + i;
+        uint visibilityData = uint(sectionVisibility.data[visibilityIndex]);
+
+        if ((visibilityData & 1u) == 1u) {
+            sectionIndices.data[baseSectionId + workId.x++].x = uint8_t(visibilityIndex & 0xFFu);
+        }
+
+        uint translucentVisibilityIndex = getReflectedTranslucentSectionId(visibilityIndex);
+        uint translucentVisibilityData = uint(sectionVisibility.data[translucentVisibilityIndex]);
+
+        if ((translucentVisibilityData & 1u) == 1u && hasTranslucentData(translucentVisibilityIndex)) {
+            sectionIndices.data[baseSectionId + workId.y++].y = uint8_t(translucentVisibilityIndex & 0xFFu);
+        }
+
+        if ((visibilityData & 3u) == 1u) {
+            sectionIndices.data[baseSectionId + workId.z++].z = uint8_t(visibilityIndex & 0xFFu);
+        }
+    }
+
+    if (lane == 0u) {
+        terrainCommandBuffer.data[gl_WorkGroupID.x] = uvec4(totalSectionCount.x, 1, 1, baseSectionId);
+        translucencyCommandBuffer.data[(uint(regionCount) - gl_WorkGroupID.x) - 1u] = uvec4(totalSectionCount.y, 1, 1, baseSectionId);
+        temporalCommandBuffer.data[gl_WorkGroupID.x] = uvec4(totalSectionCount.z, 1, 1, baseSectionId);
+
+        #ifdef STATISTICS_SECTIONS
+            atomicAdd(statistics_buffer.data[1], totalSectionCount.x);
+            atomicAdd(statistics_buffer.data[2], totalSectionCount.y);
+            atomicAdd(statistics_buffer.data[3], totalSectionCount.z);
+        #endif
+    }
+}

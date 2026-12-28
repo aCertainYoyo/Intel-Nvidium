@@ -1,0 +1,125 @@
+#version 460
+
+#define WORKGROUP_LANES 32
+#define SECTIONS_PER_LANE 8
+
+#import <nvidium:mdi/mdi_scene.glsl>
+
+layout(local_size_x = WORKGROUP_LANES) in;
+
+shared uvec3 wgSectionPrefix[WORKGROUP_LANES];
+
+uint getReflectedTranslucentSectionId(uint sectionId) {
+    ivec4 header = mdiSectionData.data[sectionId].header;
+    if (!sectionEmpty(header)) {
+        sectionId &= ~0xFFu;
+        sectionId |= uint((header.y >> 18) & 0xFF);
+    }
+    return sectionId;
+}
+
+bool hasTranslucentData(uint sectionId) {
+    return mdiSectionData.data[sectionId].tranlucentQuadCount > 0;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint regionCountVal = getRegionCount();
+    uint baseSectionId = mdiRegionIndices.data[gl_WorkGroupID.x] << 8;
+
+    if (mdiRegionVisibility.data[gl_WorkGroupID.x] == 0u) {
+        for (uint i = 0u; i < SECTIONS_PER_LANE; i++) {
+            uint index = baseSectionId + lane * SECTIONS_PER_LANE + i;
+            mdiSectionVisibility.data[index] = 0u;
+        }
+
+        if (lane == 0u) {
+            mdiTerrainCmd.data[gl_WorkGroupID.x] = uvec4(0);
+            mdiTranslucencyCmd.data[(regionCountVal - gl_WorkGroupID.x) - 1u] = uvec4(0);
+            mdiTemporalCmd.data[gl_WorkGroupID.x] = uvec4(0);
+        }
+        return;
+    }
+
+    uvec3 renderCounts = uvec3(0);
+    for (uint i = 0u; i < SECTIONS_PER_LANE; i++) {
+        uint visibilityIndex = baseSectionId + lane * SECTIONS_PER_LANE + i;
+        uint visibilityData = mdiSectionVisibility.data[visibilityIndex] & 0xFFu;
+        if (visibilityData != 0u && sectionEmpty(mdiSectionData.data[visibilityIndex].header)) {
+            mdiSectionVisibility.data[visibilityIndex] = 0u;
+            visibilityData = 0u;
+        }
+
+        uint translucentVisibilityIndex = getReflectedTranslucentSectionId(visibilityIndex);
+        uint translucentVisibilityData = mdiSectionVisibility.data[translucentVisibilityIndex] & 0xFFu;
+
+        renderCounts += uvec3(
+            uint((visibilityData & 1u) == 1u),
+            uint((translucentVisibilityData & 1u) == 1u && hasTranslucentData(translucentVisibilityIndex)),
+            uint((visibilityData & 3u) == 1u)
+        );
+    }
+
+    wgSectionPrefix[lane] = renderCounts;
+    barrier();
+
+    uvec3 addend = (lane >= 1u) ? wgSectionPrefix[lane - 1u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 2u) ? wgSectionPrefix[lane - 2u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 4u) ? wgSectionPrefix[lane - 4u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 8u) ? wgSectionPrefix[lane - 8u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    addend = (lane >= 16u) ? wgSectionPrefix[lane - 16u] : uvec3(0);
+    barrier();
+    wgSectionPrefix[lane] += addend;
+    barrier();
+
+    uvec3 totalSectionCount = wgSectionPrefix[WORKGROUP_LANES - 1];
+    uvec3 workId = wgSectionPrefix[lane] - renderCounts;
+
+    for (uint i = 0u; i < SECTIONS_PER_LANE; i++) {
+        uint visibilityIndex = baseSectionId + lane * SECTIONS_PER_LANE + i;
+        uint visibilityData = mdiSectionVisibility.data[visibilityIndex] & 0xFFu;
+
+        if ((visibilityData & 1u) == 1u) {
+            mdiSectionIndices.data[baseSectionId + workId.x++].x = visibilityIndex & 0xFFu;
+        }
+
+        uint translucentVisibilityIndex = getReflectedTranslucentSectionId(visibilityIndex);
+        uint translucentVisibilityData = mdiSectionVisibility.data[translucentVisibilityIndex] & 0xFFu;
+
+        if ((translucentVisibilityData & 1u) == 1u && hasTranslucentData(translucentVisibilityIndex)) {
+            mdiSectionIndices.data[baseSectionId + workId.y++].y = translucentVisibilityIndex & 0xFFu;
+        }
+
+        if ((visibilityData & 3u) == 1u) {
+            mdiSectionIndices.data[baseSectionId + workId.z++].z = visibilityIndex & 0xFFu;
+        }
+    }
+
+    if (lane == 0u) {
+        mdiTerrainCmd.data[gl_WorkGroupID.x] = uvec4(totalSectionCount.x, 1, 1, baseSectionId);
+        mdiTranslucencyCmd.data[(regionCountVal - gl_WorkGroupID.x) - 1u] = uvec4(totalSectionCount.y, 1, 1, baseSectionId);
+        mdiTemporalCmd.data[gl_WorkGroupID.x] = uvec4(totalSectionCount.z, 1, 1, baseSectionId);
+
+        #ifdef STATISTICS_SECTIONS
+            atomicAdd(mdiStats.data[1], totalSectionCount.x);
+            atomicAdd(mdiStats.data[2], totalSectionCount.y);
+            atomicAdd(mdiStats.data[3], totalSectionCount.z);
+        #endif
+    }
+}
